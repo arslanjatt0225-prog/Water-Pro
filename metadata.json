@@ -1,0 +1,6 @@
+{
+  "name": "AquaFlow SaaS",
+  "description": "Multi-tenant Water Filtration Plant Management SaaS platform for 19-liter bottle sales, refills, rider dispatch, bottle inventory tracking, and subscription billing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,219 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: #0D214A;
+    background-color: #EDF4FC;
+    scroll-behavior: smooth;
+    overflow-x: clip;
+  }
+
+  body {
+    overflow-x: clip;
+    background-color: #EDF4FC;
+    background-image:
+      radial-gradient(circle at 0% 0%, rgba(0, 128, 255, 0.06), transparent 40%),
+      radial-gradient(circle at 100% 0%, rgba(0, 194, 232, 0.06), transparent 36%),
+      radial-gradient(circle at 80% 100%, rgba(0, 82, 180, 0.045), transparent 44%);
+    background-attachment: fixed;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+
+  input[type="checkbox"] {
+    accent-color: #0066E6;
+    transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 150ms ease;
+    cursor: pointer;
+  }
+
+  input[type="checkbox"]:hover {
+    transform: scale(1.06);
+  }
+
+  input[type="checkbox"]:active {
+    transform: scale(0.94);
+  }
+
+  button, a, select, input, textarea {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid rgba(0, 102, 230, 0.6);
+    outline-offset: 2px;
+  }
+}
+
+.pb-safe {
+  padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    #E6EFF9 25%,
+    #F3F8FE 38%,
+    #DCE8F7 50%,
+    #F3F8FE 62%,
+    #E6EFF9 75%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.6s ease-in-out infinite;
+}
+
+.saas-card {
+  background-color: #FFFFFF;
+  border: 1px solid #DCE8F6;
+  border-radius: 1.25rem;
+  box-shadow: 0 2px 6px rgba(10, 35, 80, 0.03), 0 12px 26px -16px rgba(0, 82, 180, 0.14);
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 200ms ease;
+}
+
+.saas-card:hover {
+  box-shadow: 0 16px 32px -16px rgba(0, 102, 230, 0.22), 0 4px 12px -4px rgba(10, 35, 80, 0.05);
+  border-color: #BFD8F4;
+}
+
+.saas-card-lift:hover {
+  transform: translateY(-2px);
+}
+
+.saas-btn-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.saas-btn-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, 0.24) 50%, transparent 75%);
+  transform: translateX(-120%);
+  transition: transform 520ms cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+
+.saas-btn-sheen:hover:not(:disabled)::after {
+  transform: translateX(120%);
+}
+
+/* Custom sleek sidebar scrollbar */
+.wp-sidebar-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+.wp-sidebar-scroll::-webkit-scrollbar-thumb {
+  background: rgba(147, 197, 253, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #B8CEE6;
+  border-radius: 9999px;
+  transition: background-color 150ms ease;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #8EB2D9;
+}
+
+@keyframes wp-float-slow {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(var(--wp-rot, 0deg));
+  }
+  50% {
+    transform: translate3d(0, -14px, 0) rotate(calc(var(--wp-rot, 0deg) + 2deg));
+  }
+}
+
+@keyframes wp-float-gentle {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(4px, -10px, 0) scale(1.03);
+  }
+}
+
+@keyframes wp-bubble-drift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+    opacity: var(--wp-op, 0.22);
+  }
+  50% {
+    transform: translate3d(6px, -18px, 0);
+    opacity: calc(var(--wp-op, 0.22) * 1.35);
+  }
+}
+
+.wp-float-slow {
+  animation: wp-float-slow 9s ease-in-out infinite;
+}
+
+.wp-float-slow-alt {
+  animation: wp-float-slow 11.5s ease-in-out infinite reverse;
+}
+
+.wp-float-gentle {
+  animation: wp-float-gentle 7.5s ease-in-out infinite;
+}
+
+.wp-bubble-drift {
+  animation: wp-bubble-drift 8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #FFFFFF !important;
+    background-image: none !important;
+  }
+}

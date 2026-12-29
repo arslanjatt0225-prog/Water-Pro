@@ -1,0 +1,34 @@
+{
+  "id": "/",
+  "name": "WaterPro SaaS — Water Filtration Plant Management",
+  "short_name": "WaterPro",
+  "description": "Multi-tenant Water Filtration Plant Management SaaS platform for 19-liter bottle sales, refills, rider dispatch, inventory tracking, and billing.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#00347A",
+  "background_color": "#EDF4FC",
+  "lang": "en",
+  "categories": ["business", "productivity", "utilities"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
