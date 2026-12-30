@@ -1731,15 +1731,22 @@ export function RidersPage() {
   const [rForm, setRForm] = useState({ rider_id: '', issued_filled: 50, delivered_qty: 45, returned_empty: 40, cash_expected: 0, cash_collected: 0, notes: '' });
 
   async function load() {
-    const [r, ds, rc] = await Promise.all([
-      apiFetch<any[]>('/api/plant/riders'),
-      apiFetch<any[]>(`/api/plant/riders/daily-summary?date=${summaryDate}`).catch(() => []),
-      apiFetch<any[]>('/api/plant/reconciliations'),
-    ]);
-    setRiders(r);
-    setDailySummary(ds);
-    setRecons(rc);
-    if (!rForm.rider_id && r[0]) setRForm((f) => ({ ...f, rider_id: r[0].id }));
+    try {
+      const [r, ds, rc] = await Promise.all([
+        apiFetch<any[]>('/api/plant/riders'),
+        apiFetch<any[] | { riders?: any[] }>(`/api/plant/riders/daily-summary?date=${summaryDate}`).catch(() => ({ riders: [] })),
+        apiFetch<any[]>('/api/plant/reconciliations'),
+      ]);
+      const safeRiders = Array.isArray(r) ? r : [];
+      const safeSummary = Array.isArray(ds) ? ds : Array.isArray(ds?.riders) ? ds.riders : [];
+      const safeRecons = Array.isArray(rc) ? rc : [];
+      setRiders(safeRiders);
+      setDailySummary(safeSummary);
+      setRecons(safeRecons);
+      if (!rForm.rider_id && safeRiders[0]) setRForm((f) => ({ ...f, rider_id: safeRiders[0].id }));
+    } catch (err: any) {
+      toast(err.message || 'Failed to load rider operations.', 'error');
+    }
   }
   useEffect(() => { load(); }, [summaryDate]);
 
