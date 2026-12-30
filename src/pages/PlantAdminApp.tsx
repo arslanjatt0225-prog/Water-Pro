@@ -26,7 +26,7 @@ const ALL_PLANT_NAV: Array<NavItem & { perm?: string }> = [
   { key: 'pos', label: 'POS & Counter Sales', shortLabel: 'POS', icon: ShoppingCart, perm: 'create_sales' },
   { key: 'customers', label: 'Customers', shortLabel: 'Clients', icon: Users, perm: 'manage_customers' },
   { key: 'deliveries', label: 'Orders & Deliveries', shortLabel: 'Orders', icon: Truck, perm: 'manage_deliveries' },
-  { key: 'riders', label: 'Riders & Reconcile', icon: Truck, perm: 'manage_riders' },
+  { key: 'riders', label: 'Rider Operations', icon: Truck, perm: 'manage_riders' },
   { key: 'inventory', label: 'Inventory', shortLabel: 'Stock', icon: Boxes, perm: 'manage_inventory' },
   { key: 'expenses', label: 'Expenses', icon: Receipt, perm: 'manage_expenses' },
   { key: 'employees', label: 'Employees & Payroll', icon: UserPlus, perm: 'manage_employees' },

@@ -59,6 +59,7 @@ export interface AuthUser {
   role: Role;
   permissions: Permission[];
   isActive: boolean;
+  mustChangePassword: boolean;
 }
 
 declare global {
@@ -210,7 +211,7 @@ export function verifyCookieCsrf(req: Request): boolean {
 
 export function loadUserById(userId: string): AuthUser | null {
   const row = db.prepare(`
-    SELECT id, plant_id, name, email, phone, role, permissions_json, is_active
+    SELECT id, plant_id, name, email, phone, role, permissions_json, is_active, COALESCE(must_change_password, 0) as must_change_password
     FROM users WHERE id = ?
   `).get(userId) as {
     id: string;
@@ -221,6 +222,7 @@ export function loadUserById(userId: string): AuthUser | null {
     role: Role;
     permissions_json: string;
     is_active: number;
+    must_change_password: number;
   } | undefined;
   if (!row || row.is_active !== 1) return null;
   let perms: Permission[] = [];
@@ -239,6 +241,7 @@ export function loadUserById(userId: string): AuthUser | null {
     role: row.role,
     permissions: row.role === 'super_admin' || row.role === 'plant_admin' ? [...ALL_PERMISSIONS] : perms,
     isActive: row.is_active === 1,
+    mustChangePassword: row.must_change_password === 1,
   };
 }
 

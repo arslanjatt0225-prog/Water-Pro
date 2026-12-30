@@ -149,112 +149,11 @@ authRouter.post('/setup', (req, res) => {
   }
 });
 
-// Self-service Plant registration with 7-day free trial
-authRouter.post('/register-plant', (req, res) => {
-  const parsed = registerPlantSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data' });
-    return;
-  }
-  const data = parsed.data;
-  const email = data.email.toLowerCase();
-
-  const existingEmail = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existingEmail) {
-    res.status(409).json({ error: 'An account with this email already exists.' });
-    return;
-  }
-
-  const plan = db.prepare('SELECT * FROM plans WHERE code = ? AND is_active = 1').get(data.planCode) as {
-    id: string; code: string; name: string; monthly_price: number; yearly_price: number; trial_days: number;
-  } | undefined;
-  if (!plan) {
-    res.status(400).json({ error: 'Selected plan is unavailable' });
-    return;
-  }
-
-  const settings = db.prepare('SELECT default_trial_days, default_grace_days FROM platform_settings WHERE id = 1').get() as {
-    default_trial_days: number; default_grace_days: number;
-  } | undefined;
-
-  const trialDays = settings?.default_trial_days || plan.trial_days || 7;
-  const graceDays = settings?.default_grace_days || 3;
-
-  try {
-    const ids = withTransaction(() => {
-      const now = new Date().toISOString();
-      const plantId = newId('plt');
-      const userId = newId('usr');
-      const subId = newId('sub');
-
-      db.prepare(`
-        INSERT INTO plants (id, name, owner_name, admin_email, phone, address, city, status, water_price, bottle_price, delivery_charge, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 50, 1000, 0, ?, ?)
-      `).run(plantId, data.plantName, data.ownerName, email, data.phone, data.address || '', data.city, now, now);
-
-      db.prepare(`
-        INSERT INTO inventory (plant_id, opening_stock, new_bottle_stock, sold_bottles, filled_bottles, empty_plant_bottles, damaged_bottles, missing_bottles, updated_at)
-        VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)
-      `).run(plantId, now);
-
-      db.prepare(`
-        INSERT INTO users (id, plant_id, name, email, phone, password_hash, role, permissions_json, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'plant_admin', ?, 1, ?, ?)
-      `).run(userId, plantId, data.ownerName, email, data.phone, hashPassword(data.password), JSON.stringify(DEFAULT_ROLE_PERMISSIONS.plant_admin), now, now);
-
-      const calc = calculateSubscription({
-        monthlyPrice: plan.monthly_price,
-        yearlyPrice: plan.yearly_price,
-        billingCycle: 'monthly',
-        isTrial: true,
-        trialDays,
-      });
-
-      db.prepare(`
-        INSERT INTO subscriptions (id, plant_id, plan_id, billing_cycle, status, start_date, end_date, next_renewal_date, grace_days, original_price, discount_type, discount_value, discount_amount, final_amount, notes, created_at, updated_at)
-        VALUES (?, ?, ?, 'monthly', 'trial', ?, ?, ?, ?, 0, 'none', 0, 0, 0, '7-day free trial upon registration', ?, ?)
-      `).run(subId, plantId, plan.id, calc.startDate, calc.endDate, calc.nextRenewalDate, graceDays, now, now);
-
-      db.prepare(`
-        INSERT INTO subscription_history (id, plant_id, subscription_id, action, previous_plan, new_plan, previous_end_date, new_end_date, previous_status, new_status, amount, discount_amount, notes, actor_id, actor_name, created_at)
-        VALUES (?, ?, ?, 'trial_started', NULL, ?, NULL, ?, NULL, 'trial', 0, 0, 'Self-service registration trial', ?, ?, ?)
-      `).run(newId('sh'), plantId, subId, plan.name, calc.endDate, userId, data.ownerName, now);
-
-      createNotification({
-        plantId: null,
-        title: 'New Water Plant Registered',
-        message: `${data.plantName} (${data.city}) registered on a ${trialDays}-day ${plan.name} trial.`,
-        type: 'info',
-      });
-
-      createNotification({
-        plantId,
-        title: 'Welcome to AquaFlow',
-        message: `Your ${trialDays}-day free trial on the ${plan.name} plan is active until ${calc.endDate}. Configure your water/bottle pricing in Settings.`,
-        type: 'success',
-      });
-
-      return { plantId, userId };
-    });
-
-    const sessionData = getUserPayloadWithPlant(ids.userId)!;
-    const accessToken = signAccessToken({ sub: ids.userId, role: 'plant_admin', plantId: ids.plantId });
-    const { rawToken } = createRefreshSession(ids.userId, true, req.headers['user-agent'] || '');
-    setRefreshCookie(res, rawToken, true);
-
-    logAudit({
-      plantId: ids.plantId,
-      actor: sessionData.user,
-      action: 'plant.self_register',
-      entityType: 'plant',
-      entityId: ids.plantId,
-      ip: req.ip,
-    });
-
-    res.status(201).json({ accessToken, ...sessionData });
-  } catch (err) {
-    res.status(500).json({ error: (err as Error).message || 'Registration failed' });
-  }
+// Public plant self-registration is disabled: only Super Admin can create and authorize Water Filtration Plants.
+authRouter.post('/register-plant', (_req, res) => {
+  res.status(403).json({
+    error: 'Public plant registration is disabled. Please contact the Super Admin to create and authorize your plant account.',
+  });
 });
 
 authRouter.post('/login', (req, res) => {
@@ -406,13 +305,17 @@ authRouter.post('/change-password', authenticate, (req, res) => {
     return;
   }
   const now = new Date().toISOString();
-  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(hashPassword(parsed.data.newPassword), now, req.user!.id);
+  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?').run(
+    hashPassword(parsed.data.newPassword),
+    now,
+    req.user!.id
+  );
   // Revoke other sessions
   db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ?').run(now, req.user!.id);
   const { rawToken } = createRefreshSession(req.user!.id, false, req.headers['user-agent'] || '');
   setRefreshCookie(res, rawToken, false);
   logAudit({ plantId: req.user!.plantId, actor: req.user!, action: 'auth.password_changed', entityType: 'user', entityId: req.user!.id, ip: req.ip });
-  res.json({ ok: true });
+  res.json({ ok: true, ...getUserPayloadWithPlant(req.user!.id) });
 });
 
 // Password reset request (creates real hashed one-time reset token; requires administrator delivery when email SMTP is not configured)
@@ -465,7 +368,7 @@ authRouter.post('/reset-password', (req, res) => {
   }
   const now = new Date().toISOString();
   withTransaction(() => {
-    db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(hashPassword(parsed.data.newPassword), now, row.user_id);
+    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?').run(hashPassword(parsed.data.newPassword), now, row.user_id);
     db.prepare('UPDATE password_resets SET used_at = ? WHERE id = ?').run(now, row.id);
     db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ?').run(now, row.user_id);
   });

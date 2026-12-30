@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Clock,
@@ -51,6 +52,32 @@ const RIDER_NAV: NavItem[] = [
   { key: 'support', label: 'Support', icon: HelpCircle },
 ];
 
+const FAILURE_REASONS = [
+  'Customer not available',
+  'Phone not reachable',
+  'Door locked / closed',
+  'Wrong or incomplete address',
+  'Customer refused delivery',
+  'No empty bottles ready',
+  'Payment issue',
+  'Other',
+];
+
+function safeMapsHref(mapsUrl?: string | null, fallback?: string | null): string | null {
+  const raw = String(mapsUrl || '').trim();
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return raw;
+    } catch {
+      // fall through
+    }
+  }
+  return fallback || null;
+}
+
+type SectionKey = 'urgent' | 'todayScheduled' | 'dailyRegular' | 'weeklyScheduled' | 'pending' | 'completed';
+
 export function RiderPortal({
   session,
   onSessionUpdate,
@@ -67,7 +94,7 @@ export function RiderPortal({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<any>(null);
-  const [deliveryFilter, setDeliveryFilter] = useState<'today' | 'upcoming' | 'all'>('today');
+  const [sectionKey, setSectionKey] = useState<SectionKey>('todayScheduled');
   const [form, setForm] = useState({
     status: 'delivered',
     delivered_water_qty: 0,
@@ -75,6 +102,11 @@ export function RiderPortal({
     returned_empty_qty: 0,
     collected_amount: 0,
     payment_method: 'cash',
+    failure_reason: '',
+    failure_reason_custom: '',
+    issue_notes: '',
+    proof_note: '',
+    proof_photo: '',
     notes: '',
   });
 
@@ -98,19 +130,47 @@ export function RiderPortal({
   function openComplete(order: any) {
     setSelected(order);
     setForm({
-      status: 'delivered',
-      delivered_water_qty: order.requested_water_qty,
-      delivered_bottle_qty: order.requested_bottle_qty,
-      returned_empty_qty: order.requested_water_qty,
-      collected_amount: order.total_amount,
+      status: order.status === 'failed' ? 'delivered' : 'delivered',
+      delivered_water_qty: Number(order.requested_water_qty || 0),
+      delivered_bottle_qty: Number(order.requested_bottle_qty || 0),
+      returned_empty_qty: Number(order.requested_water_qty || 0),
+      collected_amount: Number(order.total_amount || 0),
       payment_method: order.payment_method || 'cash',
+      failure_reason: '',
+      failure_reason_custom: '',
+      issue_notes: order.issue_notes || '',
+      proof_note: order.proof_note || '',
+      proof_photo: '',
       notes: order.notes || '',
     });
+  }
+
+  function handleProofPhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 250 * 1024) {
+      toast('Proof photo must be 250KB or smaller.', 'error');
+      e.target.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setForm((prev) => ({ ...prev, proof_photo: reader.result as string }));
+      }
+    };
+    reader.readAsDataURL(file);
   }
 
   async function submitUpdate(e: React.FormEvent) {
     e.preventDefault();
     if (!selected) return;
+    const resolvedFailureReason =
+      form.failure_reason === 'Other' ? form.failure_reason_custom.trim() : form.failure_reason.trim();
+    if (form.status === 'failed' && !resolvedFailureReason) {
+      toast('Please select or enter a failure reason.', 'error');
+      return;
+    }
     try {
       await apiFetch(`/api/plant/deliveries/${selected.id}/status`, {
         method: 'PATCH',
@@ -121,7 +181,11 @@ export function RiderPortal({
           returned_empty_qty: Number(form.returned_empty_qty),
           collected_amount: Number(form.collected_amount),
           payment_method: form.payment_method,
-          notes: form.notes,
+          failure_reason: resolvedFailureReason || undefined,
+          issue_notes: form.issue_notes.trim() || undefined,
+          proof_note: form.proof_note.trim() || undefined,
+          proof_photo: form.proof_photo || undefined,
+          notes: form.notes.trim(),
         }),
       });
       toast(`Order ${selected.order_no} updated.`, 'success');
@@ -148,32 +212,48 @@ export function RiderPortal({
   const todayDeliveries: any[] = data?.deliveries || [];
   const upcomingDeliveries: any[] = data?.upcomingDeliveries || [];
   const recentCompleted: any[] = data?.recentCompleted || [];
+  const sections: Record<SectionKey, any[]> = data?.sections || {
+    urgent: todayDeliveries.filter((d) => d.priority === 'urgent' && !['delivered', 'partially_delivered', 'cancelled'].includes(d.status)),
+    todayScheduled: todayDeliveries,
+    dailyRegular: todayDeliveries.filter((d) => d.delivery_type === 'daily_regular'),
+    weeklyScheduled: [...todayDeliveries, ...upcomingDeliveries].filter((d) => d.delivery_type === 'weekly_scheduled'),
+    pending: todayDeliveries.filter((d) => ['pending', 'assigned', 'out_for_delivery', 'failed'].includes(d.status)),
+    completed: todayDeliveries.filter((d) => ['delivered', 'partially_delivered'].includes(d.status)),
+  };
   const summary = data?.summary || {};
   const monthSummary = data?.monthSummary || {};
 
   const firstName = (session.user.name || 'Rider').trim().split(' ')[0];
 
   const schedulePreview = useMemo(
-    () => [...todayDeliveries, ...upcomingDeliveries].slice(0, 6),
-    [todayDeliveries, upcomingDeliveries],
+    () => [...sections.urgent, ...todayDeliveries.filter((d) => d.priority !== 'urgent'), ...upcomingDeliveries].slice(0, 6),
+    [sections.urgent, todayDeliveries, upcomingDeliveries],
   );
 
+  const sectionTabs: Array<{ key: SectionKey; label: string; count: number; urgent?: boolean }> = [
+    { key: 'urgent', label: 'Urgent', count: sections.urgent.length, urgent: true },
+    { key: 'todayScheduled', label: 'Today', count: sections.todayScheduled.length },
+    { key: 'dailyRegular', label: 'Daily Regular', count: sections.dailyRegular.length },
+    { key: 'weeklyScheduled', label: 'Weekly', count: sections.weeklyScheduled.length },
+    { key: 'pending', label: 'Pending', count: sections.pending.length },
+    { key: 'completed', label: 'Completed', count: sections.completed.length },
+  ];
+
   const filteredDeliveries = useMemo(() => {
-    const source =
-      deliveryFilter === 'today'
-        ? todayDeliveries
-        : deliveryFilter === 'upcoming'
-          ? upcomingDeliveries
-          : [...todayDeliveries, ...upcomingDeliveries];
+    const source = sections[sectionKey] || [];
     const q = search.trim().toLowerCase();
     if (!q) return source;
     return source.filter(
       (d) =>
+        (d.short_name || '').toLowerCase().includes(q) ||
         (d.customer_name || '').toLowerCase().includes(q) ||
+        (d.customer_code || '').toLowerCase().includes(q) ||
+        (d.location_code || '').toLowerCase().includes(q) ||
         (d.order_no || '').toLowerCase().includes(q) ||
+        (d.area || '').toLowerCase().includes(q) ||
         (d.customer_address || '').toLowerCase().includes(q),
     );
-  }, [deliveryFilter, todayDeliveries, upcomingDeliveries, search]);
+  }, [sections, sectionKey, search]);
 
   const perfLabel =
     (monthSummary.totalAssigned || 0) === 0
@@ -185,38 +265,71 @@ export function RiderPortal({
           : 'Needs Focus';
 
   const renderDeliveryCard = (d: any, idx: number) => {
-    const mapsUrl = buildGoogleMapsUrl(d.customer_address, d.lat, d.lng);
-    const isDone = ['delivered', 'partially_delivered', 'cancelled', 'failed'].includes(d.status);
+    const fallbackMaps = buildGoogleMapsUrl(d.location_address || d.customer_address, d.location_lat ?? d.lat, d.location_lng ?? d.lng);
+    const mapsUrl = safeMapsHref(d.location_maps_url || d.maps_url, fallbackMaps);
+    const isDone = ['delivered', 'partially_delivered', 'cancelled'].includes(d.status);
+    const displayName = d.short_name || d.customer_name;
+    const addressLine = d.location_address || d.customer_address || '';
     return (
       <motion.div
         key={d.id}
         initial={{ opacity: 0, y: 10 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.22, delay: Math.min(idx * 0.04, 0.24) }}
-        className={`${cardCls} p-4 sm:p-5 space-y-3.5 hover:-translate-y-0.5`}
+        className={`${cardCls} p-4 sm:p-5 space-y-3 hover:-translate-y-0.5 ${d.priority === 'urgent' && !isDone ? 'ring-2 ring-rose-300/70' : ''}`}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 flex-wrap">
               <span className="text-xs font-mono font-bold text-[#0066E6]">{d.order_no}</span>
-              <span className="text-[11px] font-medium text-[#5A759E]">{formatDate(d.scheduled_date)}</span>
+              {d.customer_code && <span className="text-[10px] font-mono font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">{d.customer_code}</span>}
+              {d.location_code && <span className="text-[10px] font-mono font-semibold text-sky-700 bg-sky-50 px-1.5 py-0.5 rounded">{d.location_code}</span>}
+              {d.priority === 'urgent' && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded">
+                  <AlertTriangle className="w-2.5 h-2.5" /> Urgent
+                </span>
+              )}
             </div>
-            <div className="text-base font-extrabold text-[#0A204C] truncate mt-0.5">{d.customer_name}</div>
+            <div className="text-base font-extrabold text-[#0A204C] truncate mt-0.5">{displayName}</div>
+            {d.short_name && d.short_name !== d.customer_name && (
+              <div className="text-[11px] text-[#5A759E] truncate">{d.customer_name}</div>
+            )}
           </div>
           <StatusText value={d.status} />
         </div>
 
         <div className="space-y-1.5 text-xs text-[#3B5680]">
-          <div className="flex items-center gap-2">
-            <Phone className="w-3.5 h-3.5 text-[#0066E6] shrink-0" />
-            <a href={`tel:${d.customer_phone}`} className="text-[#0066E6] hover:underline font-semibold">
-              {d.customer_phone}
-            </a>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5">
+              <Phone className="w-3.5 h-3.5 text-[#0066E6] shrink-0" />
+              <a href={`tel:${d.customer_phone}`} className="text-[#0066E6] hover:underline font-semibold">
+                {d.customer_phone}
+              </a>
+            </div>
+            <span className="text-[11px] font-medium text-[#5A759E]">{formatDate(d.scheduled_date)}{d.scheduled_time ? ` · ${d.scheduled_time}` : ''}</span>
           </div>
           <div className="flex items-start gap-2">
             <MapPin className="w-3.5 h-3.5 text-[#5A759E] mt-0.5 shrink-0" />
-            <span>{d.customer_address || 'No address saved'}</span>
+            <div>
+              {d.location_label && <span className="font-semibold text-[#0A204C]">{d.location_label}: </span>}
+              <span>{addressLine || 'No address saved'}</span>
+              {(d.area || d.landmark) && (
+                <div className="text-[11px] text-[#5A759E]">
+                  {[d.area, d.landmark ? `Near ${d.landmark}` : ''].filter(Boolean).join(' · ')}
+                </div>
+              )}
+            </div>
           </div>
+          {d.special_instructions && (
+            <div className="bg-amber-50/80 border border-amber-200/80 text-amber-900 rounded-lg px-2.5 py-1.5 text-[11px]">
+              <strong>Note:</strong> {d.special_instructions}
+            </div>
+          )}
+          {d.failure_reason && d.status === 'failed' && (
+            <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg px-2.5 py-1.5 text-[11px]">
+              <strong>Failure reason:</strong> {d.failure_reason}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-3 gap-2 text-center bg-[#F3F8FE] border border-[#E1ECF8] rounded-xl p-2.5 text-xs">
@@ -256,7 +369,7 @@ export function RiderPortal({
                 </button>
               ) : (
                 <button type="button" onClick={() => openComplete(d)} className={`${btnPrimaryCls} text-xs py-2`}>
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Complete
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {d.status === 'failed' ? 'Retry / Update' : 'Complete'}
                 </button>
               )}
             </div>
@@ -486,12 +599,12 @@ export function RiderPortal({
         </div>
       )}
 
-      {/* ── My Deliveries Tab ───────────────────────────────────────────── */}
+      {/* ── My Deliveries Tab (6 Mobile-Friendly Sections) ──────────────── */}
       {active === 'deliveries' && (
-        <div className="space-y-5">
+        <div className="space-y-4">
           <PageHeader
             title="My Deliveries"
-            subtitle="Call customers, open navigation, start routes, and record bottle returns."
+            subtitle="Urgent stops, daily regulars, weekly schedules, pending drops, and completed runs."
             actions={
               <button type="button" onClick={() => void load()} className={btnSecondaryCls}>
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> Refresh
@@ -499,27 +612,45 @@ export function RiderPortal({
             }
           />
 
-          <div className={filterBarCls}>
+          {/* Daily Rider Summary Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-center text-xs">
             {[
-              { key: 'today' as const, label: `Today (${todayDeliveries.length})` },
-              { key: 'upcoming' as const, label: `Upcoming (${upcomingDeliveries.length})` },
-              { key: 'all' as const, label: `All (${todayDeliveries.length + upcomingDeliveries.length})` },
-            ].map((t) => (
-              <button
-                key={t.key}
-                type="button"
-                onClick={() => setDeliveryFilter(t.key)}
-                className={filterBtnCls(deliveryFilter === t.key)}
-              >
-                {t.label}
-              </button>
+              { label: 'Assigned', value: summary.assigned || 0, tone: 'text-[#0A204C]' },
+              { label: 'Completed', value: summary.completed || 0, tone: 'text-emerald-700' },
+              { label: 'Pending', value: summary.pending || 0, tone: 'text-amber-600' },
+              { label: 'Failed', value: summary.failed || 0, tone: 'text-rose-600' },
+              { label: 'Partial', value: summary.partially_delivered || 0, tone: 'text-indigo-600' },
+              { label: 'Delivered', value: `${summary.bottles_delivered || 0}/${summary.bottles_assigned || 0}`, tone: 'text-[#0066E6]' },
+              { label: 'Empties', value: summary.empties_collected || 0, tone: 'text-[#0A204C]' },
+              { label: 'Collected', value: formatPKR(summary.cash_collected || 0), tone: 'text-emerald-700' },
+            ].map((item) => (
+              <div key={item.label} className="bg-white border border-[#DCEBF8] rounded-xl px-2.5 py-2 shadow-xs">
+                <div className="text-[10px] font-semibold text-[#5A759E] uppercase">{item.label}</div>
+                <div className={`text-sm font-extrabold tabular-nums mt-0.5 ${item.tone}`}>{item.value}</div>
+              </div>
             ))}
+          </div>
+
+          <div className="overflow-x-auto pb-1">
+            <div className={`${filterBarCls} inline-flex min-w-max`}>
+              {sectionTabs.map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setSectionKey(t.key)}
+                  className={`${filterBtnCls(sectionKey === t.key)} whitespace-nowrap`}
+                >
+                  {t.urgent && t.count > 0 && <AlertTriangle className="w-3 h-3 inline mr-1 -mt-0.5" />}
+                  {t.label} ({t.count})
+                </button>
+              ))}
+            </div>
           </div>
 
           {filteredDeliveries.length === 0 ? (
             <EmptyState
               icon={Truck}
-              title="No deliveries in this view"
+              title="No deliveries in this section"
               description={search ? 'Try clearing the search bar to see all assigned stops.' : 'New assignments from your plant manager will appear here.'}
             />
           ) : (
@@ -696,14 +827,14 @@ export function RiderPortal({
         </div>
       )}
 
-      {/* ── Complete Delivery Modal (Full Existing Contract) ─────────────── */}
+      {/* ── Complete / Update Delivery Modal ──────────────────────────────── */}
       <Modal
         open={!!selected}
-        title={`Complete ${selected?.order_no || ''}`}
-        subtitle={selected?.customer_name}
+        title={`Update ${selected?.order_no || ''}`}
+        subtitle={selected?.short_name || selected?.customer_name}
         onClose={() => setSelected(null)}
       >
-        <form onSubmit={submitUpdate} className="space-y-3.5">
+        <form onSubmit={submitUpdate} className="space-y-3.5 max-h-[75vh] overflow-y-auto pr-1">
           <div>
             <label className={labelCls}>Delivery Status</label>
             <select
@@ -713,67 +844,132 @@ export function RiderPortal({
             >
               <option value="delivered">Delivered</option>
               <option value="partially_delivered">Partially Delivered</option>
+              <option value="pending">Pending / Reschedule</option>
               <option value="failed">Failed</option>
               <option value="cancelled">Cancelled</option>
             </select>
           </div>
-          <div className="grid grid-cols-3 gap-2.5">
-            <div>
-              <label className={labelCls}>Water Qty</label>
-              <input
-                type="number"
-                min={0}
-                className={inputCls}
-                value={form.delivered_water_qty}
-                onChange={(e) => setForm({ ...form, delivered_water_qty: Number(e.target.value) })}
-              />
+
+          {(form.status === 'failed' || form.status === 'pending') && (
+            <div className="space-y-2.5 bg-rose-50/50 border border-rose-200/80 rounded-xl p-3">
+              <div>
+                <label className={labelCls}>
+                  {form.status === 'failed' ? 'Failure Reason (Required)' : 'Reason for Keeping Pending'}
+                </label>
+                <select
+                  className={inputCls}
+                  value={form.failure_reason}
+                  onChange={(e) => setForm({ ...form, failure_reason: e.target.value })}
+                  required={form.status === 'failed'}
+                >
+                  <option value="">Select reason...</option>
+                  {FAILURE_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+                </select>
+              </div>
+              {form.failure_reason === 'Other' && (
+                <div>
+                  <label className={labelCls}>Specify Reason</label>
+                  <input
+                    className={inputCls}
+                    placeholder="Enter specific reason"
+                    value={form.failure_reason_custom}
+                    onChange={(e) => setForm({ ...form, failure_reason_custom: e.target.value })}
+                    required={form.status === 'failed'}
+                  />
+                </div>
+              )}
             </div>
-            <div>
-              <label className={labelCls}>New Bottles</label>
-              <input
-                type="number"
-                min={0}
-                className={inputCls}
-                value={form.delivered_bottle_qty}
-                onChange={(e) => setForm({ ...form, delivered_bottle_qty: Number(e.target.value) })}
-              />
-            </div>
-            <div>
-              <label className={labelCls}>Empties Back</label>
-              <input
-                type="number"
-                min={0}
-                className={inputCls}
-                value={form.returned_empty_qty}
-                onChange={(e) => setForm({ ...form, returned_empty_qty: Number(e.target.value) })}
-              />
-            </div>
+          )}
+
+          {['delivered', 'partially_delivered'].includes(form.status) && (
+            <>
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className={labelCls}>Water Qty</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className={inputCls}
+                    value={form.delivered_water_qty}
+                    onChange={(e) => setForm({ ...form, delivered_water_qty: Number(e.target.value) })}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>New Bottles</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className={inputCls}
+                    value={form.delivered_bottle_qty}
+                    onChange={(e) => setForm({ ...form, delivered_bottle_qty: Number(e.target.value) })}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Empties Back</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className={inputCls}
+                    value={form.returned_empty_qty}
+                    onChange={(e) => setForm({ ...form, returned_empty_qty: Number(e.target.value) })}
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className={labelCls}>Cash / Payment Collected</label>
+                  <input
+                    type="number"
+                    min={0}
+                    className={inputCls}
+                    value={form.collected_amount}
+                    onChange={(e) => setForm({ ...form, collected_amount: Number(e.target.value) })}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Method</label>
+                  <select
+                    className={inputCls}
+                    value={form.payment_method}
+                    onChange={(e) => setForm({ ...form, payment_method: e.target.value })}
+                  >
+                    <option value="cash">Cash</option>
+                    <option value="jazzcash">JazzCash</option>
+                    <option value="easypaisa">Easypaisa</option>
+                    <option value="bank_transfer">Bank Transfer</option>
+                    <option value="credit">Credit / Due</option>
+                  </select>
+                </div>
+              </div>
+            </>
+          )}
+
+          <div>
+            <label className={labelCls}>Proof Note (optional)</label>
+            <input
+              className={inputCls}
+              placeholder="e.g., Left with guard / received by Mr. Ali"
+              value={form.proof_note}
+              onChange={(e) => setForm({ ...form, proof_note: e.target.value })}
+            />
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className={labelCls}>Cash / Payment Collected</label>
-              <input
-                type="number"
-                min={0}
-                className={inputCls}
-                value={form.collected_amount}
-                onChange={(e) => setForm({ ...form, collected_amount: Number(e.target.value) })}
-              />
-            </div>
-            <div>
-              <label className={labelCls}>Method</label>
-              <select
-                className={inputCls}
-                value={form.payment_method}
-                onChange={(e) => setForm({ ...form, payment_method: e.target.value })}
-              >
-                <option value="cash">Cash</option>
-                <option value="jazzcash">JazzCash</option>
-                <option value="easypaisa">Easypaisa</option>
-                <option value="bank_transfer">Bank Transfer</option>
-                <option value="credit">Credit / Due</option>
-              </select>
-            </div>
+          <div>
+            <label className={labelCls}>Proof Photo (optional, image ≤ 250KB)</label>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              onChange={handleProofPhoto}
+              className="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-blue-50 file:text-[#0066E6] file:font-semibold"
+            />
+            {form.proof_photo && <div className="text-[11px] text-emerald-600 mt-1">Photo attached.</div>}
+          </div>
+          <div>
+            <label className={labelCls}>Issue / Exception Notes (optional)</label>
+            <input
+              className={inputCls}
+              value={form.issue_notes}
+              onChange={(e) => setForm({ ...form, issue_notes: e.target.value })}
+            />
           </div>
           <div>
             <label className={labelCls}>Delivery Notes</label>

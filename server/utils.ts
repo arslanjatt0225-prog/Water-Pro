@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { db, newId } from './db.ts';
 import type { AuthUser } from './auth.ts';
 
@@ -227,3 +228,188 @@ export function safeErrorMessage(err: unknown): string {
   }
   return 'An unexpected error occurred';
 }
+
+export const EXPENSE_CATEGORIES = [
+  'Electricity Bill',
+  'Employee Salaries',
+  'Rider Salaries',
+  'Fuel',
+  'Plant Rent',
+  'Filter Replacement',
+  'Plant Maintenance',
+  'Bottle Purchases',
+  'Bottle Caps',
+  'Packaging',
+  'Internet',
+  'Transportation',
+  'Miscellaneous',
+] as const;
+
+export const EMPLOYEE_DESIGNATIONS = [
+  'Rider',
+  'Manager',
+  'Accountant',
+  'Cashier',
+  'Plant Operator',
+  'Delivery Staff',
+  'Sales Staff',
+  'Other',
+] as const;
+
+export const RIDER_DESIGNATIONS = new Set<string>(['Rider', 'Delivery Staff']);
+
+export function generateTempPassword(length = 12): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%&*';
+  const all = upper + lower + digits + symbols;
+  const pick = (pool: string) => pool[crypto.randomInt(0, pool.length)];
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < Math.max(10, length)) {
+    chars.push(pick(all));
+  }
+  // Fisher-Yates shuffle using CSPRNG
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
+export function isSafeHttpUrl(raw?: string | null): boolean {
+  const val = String(raw || '').trim();
+  if (!val) return true;
+  try {
+    const parsed = new URL(val);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeImageInput(raw?: string | null): boolean {
+  const val = String(raw || '').trim();
+  if (!val) return true;
+  if (val.length > 360_000) return false;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(val)) {
+    return true;
+  }
+  return isSafeHttpUrl(val);
+}
+
+export function nextCustomerCode(plantId: string): string {
+  const rows = db.prepare('SELECT customer_code FROM customers WHERE plant_id = ?').all(plantId) as Array<{ customer_code: string }>;
+  let maxNum = 0;
+  for (const r of rows) {
+    const m = /^CUS-(\d+)$/.exec(r.customer_code || '');
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+  }
+  return `CUS-${String(maxNum + 1).padStart(4, '0')}`;
+}
+
+export function nextLocationCode(plantId: string): string {
+  const rows = db.prepare('SELECT location_code FROM customer_locations WHERE plant_id = ?').all(plantId) as Array<{ location_code: string }>;
+  let maxNum = 0;
+  for (const r of rows) {
+    const m = /^LOC-(\d+)$/.exec(r.location_code || '');
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+  }
+  return `LOC-${String(maxNum + 1).padStart(4, '0')}`;
+}
+
+export function ensureLinkedRiderForEmployee(params: {
+  plantId: string;
+  employeeId: string;
+  userId: string | null;
+  name: string;
+  phone: string;
+  address: string;
+  cnic: string;
+  area: string;
+  salary: number;
+  joiningDate: string;
+  profilePicture: string;
+  designation: string;
+  status: 'active' | 'inactive';
+  existingLinkedRiderId?: string | null;
+}): string | null {
+  const now = new Date().toISOString();
+  const isRider = RIDER_DESIGNATIONS.has(params.designation);
+  let riderId = params.existingLinkedRiderId || null;
+
+  if (!riderId) {
+    const empRow = db.prepare('SELECT linked_rider_id FROM employees WHERE id = ? AND plant_id = ?')
+      .get(params.employeeId, params.plantId) as { linked_rider_id: string | null } | undefined;
+    riderId = empRow?.linked_rider_id || null;
+  }
+
+  if (riderId) {
+    const riderExists = db.prepare('SELECT id FROM riders WHERE id = ? AND plant_id = ?')
+      .get(riderId, params.plantId) as { id: string } | undefined;
+    if (riderExists) {
+      // Clear user_id conflict if another rider row accidentally holds the same userId
+      if (params.userId) {
+        db.prepare('UPDATE riders SET user_id = NULL WHERE user_id = ? AND id != ?').run(params.userId, riderId);
+      }
+      db.prepare(`
+        UPDATE riders
+        SET user_id = ?, name = ?, phone = ?, address = ?, cnic = ?, area = ?,
+            salary = ?, joining_date = ?, profile_picture = ?, status = ?, updated_at = ?
+        WHERE id = ? AND plant_id = ?
+      `).run(
+        params.userId,
+        params.name,
+        params.phone,
+        params.address,
+        params.cnic,
+        params.area,
+        params.salary,
+        params.joiningDate,
+        params.profilePicture,
+        isRider ? params.status : 'inactive',
+        now,
+        riderId,
+        params.plantId,
+      );
+      return riderId;
+    }
+    riderId = null;
+  }
+
+  if (!isRider) {
+    return null;
+  }
+
+  const newRiderId = newId('rdr');
+  if (params.userId) {
+    db.prepare('UPDATE riders SET user_id = NULL WHERE user_id = ?').run(params.userId);
+  }
+  db.prepare(`
+    INSERT INTO riders (
+      id, plant_id, user_id, name, phone, address, cnic, joining_date,
+      salary, area, profile_picture, status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    newRiderId,
+    params.plantId,
+    params.userId,
+    params.name,
+    params.phone,
+    params.address,
+    params.cnic,
+    params.joiningDate,
+    params.salary,
+    params.area,
+    params.profilePicture,
+    params.status,
+    now,
+    now,
+  );
+  db.prepare('UPDATE employees SET linked_rider_id = ?, updated_at = ? WHERE id = ? AND plant_id = ?')
+    .run(newRiderId, now, params.employeeId, params.plantId);
+  return newRiderId;
+}
+

@@ -611,4 +611,292 @@ export function initSchema(): void {
   }
 }
 
+export function addColumnIfMissing(table: string, column: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+function backupDatabaseOnce(): void {
+  try {
+    if (!fs.existsSync(dbPath)) return;
+    const stat = fs.statSync(dbPath);
+    if (stat.size === 0) return;
+    // Only auto-backup production/persistent DBs (skip ephemeral temp test DBs if marked)
+    if (process.env.SKIP_DB_BACKUP === '1') return;
+    const backupDir = path.join(dbDir, 'backups');
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const marker = path.join(backupDir, `.pre-v2-backup-done`);
+    if (fs.existsSync(marker)) return;
+    const backupFile = path.join(backupDir, `aquaflow-backup-${stamp}.db`);
+    db.exec(`VACUUM INTO '${backupFile.replace(/'/g, "''")}';`);
+    fs.writeFileSync(marker, `${stamp}\n${backupFile}\n`, 'utf8');
+  } catch {
+    // Non-fatal: continue startup if backup directory isn't writable
+  }
+}
+
+function migrateSchemaV2(): void {
+  const now = new Date().toISOString();
+
+  // Users: forced first-login password change
+  addColumnIfMissing('users', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+
+  // Employees: unified HR + rider directory
+  addColumnIfMissing('employees', 'designation', "TEXT NOT NULL DEFAULT 'Other'");
+  addColumnIfMissing('employees', 'email', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('employees', 'address', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('employees', 'profile_picture', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('employees', 'area', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('employees', 'cnic', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('employees', 'linked_rider_id', 'TEXT REFERENCES riders(id) ON DELETE SET NULL');
+
+  // Customers: customer codes, short name, full address metadata, separate bottle tracking
+  addColumnIfMissing('customers', 'customer_code', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('customers', 'short_name', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('customers', 'whatsapp', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('customers', 'area', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('customers', 'house_no', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('customers', 'landmark', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('customers', 'maps_url', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('customers', 'bottle_ownership_type', "TEXT NOT NULL DEFAULT 'customer_owned'");
+  addColumnIfMissing('customers', 'plant_bottles_held', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnIfMissing('customers', 'bottle_deposit', 'REAL NOT NULL DEFAULT 0');
+  addColumnIfMissing('customers', 'bottle_preference', "TEXT NOT NULL DEFAULT '19L'");
+  addColumnIfMissing('customers', 'special_instructions', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('customers', 'opening_balance', 'REAL NOT NULL DEFAULT 0');
+
+  // Sales: source, employee/rider attribution, cancel/refund lifecycle
+  addColumnIfMissing('sales', 'sale_source', "TEXT NOT NULL DEFAULT 'counter'");
+  addColumnIfMissing('sales', 'employee_id', 'TEXT REFERENCES employees(id) ON DELETE SET NULL');
+  addColumnIfMissing('sales', 'rider_id', 'TEXT REFERENCES riders(id) ON DELETE SET NULL');
+  addColumnIfMissing('sales', 'status', "TEXT NOT NULL DEFAULT 'completed'");
+  addColumnIfMissing('sales', 'refund_amount', 'REAL NOT NULL DEFAULT 0');
+  addColumnIfMissing('sales', 'cancelled_reason', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('sales', 'cancelled_at', 'TEXT');
+  addColumnIfMissing('sales', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+
+  // Expenses: title, paid_to, status, receipt URL, approval
+  addColumnIfMissing('expenses', 'title', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('expenses', 'paid_to', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('expenses', 'status', "TEXT NOT NULL DEFAULT 'paid'");
+  addColumnIfMissing('expenses', 'receipt_url', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('expenses', 'approved_by', 'TEXT');
+  addColumnIfMissing('expenses', 'source', "TEXT NOT NULL DEFAULT 'manual'");
+
+  // Salary payments: link to unified expense row to avoid double-counting
+  addColumnIfMissing('salary_payments', 'expense_id', 'TEXT REFERENCES expenses(id) ON DELETE SET NULL');
+  addColumnIfMissing('salary_payments', 'designation_snapshot', "TEXT NOT NULL DEFAULT ''");
+
+  // Deliveries: locations, schedules, priority, type, proof, reasons, price snapshot
+  addColumnIfMissing('deliveries', 'location_id', 'TEXT');
+  addColumnIfMissing('deliveries', 'schedule_id', 'TEXT');
+  addColumnIfMissing('deliveries', 'priority', "TEXT NOT NULL DEFAULT 'normal'");
+  addColumnIfMissing('deliveries', 'delivery_type', "TEXT NOT NULL DEFAULT 'one_time'");
+  addColumnIfMissing('deliveries', 'scheduled_time', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('deliveries', 'bottle_requirement', "TEXT NOT NULL DEFAULT 'refill'");
+  addColumnIfMissing('deliveries', 'special_instructions', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('deliveries', 'failure_reason', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('deliveries', 'issue_notes', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('deliveries', 'proof_note', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('deliveries', 'proof_photo', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('deliveries', 'completed_at', 'TEXT');
+  addColumnIfMissing('deliveries', 'water_unit_price', 'REAL');
+  addColumnIfMissing('deliveries', 'bottle_unit_price', 'REAL');
+
+  // New tables
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS customer_locations (
+      id TEXT PRIMARY KEY,
+      plant_id TEXT NOT NULL REFERENCES plants(id) ON DELETE RESTRICT,
+      customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      location_code TEXT NOT NULL,
+      label TEXT NOT NULL DEFAULT 'Primary',
+      short_name TEXT NOT NULL DEFAULT '',
+      location_type TEXT NOT NULL DEFAULT 'home',
+      address TEXT NOT NULL DEFAULT '',
+      area TEXT NOT NULL DEFAULT '',
+      house_no TEXT NOT NULL DEFAULT '',
+      landmark TEXT NOT NULL DEFAULT '',
+      contact_person TEXT NOT NULL DEFAULT '',
+      contact_phone TEXT NOT NULL DEFAULT '',
+      maps_url TEXT NOT NULL DEFAULT '',
+      lat REAL,
+      lng REAL,
+      instructions TEXT NOT NULL DEFAULT '',
+      is_primary INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK (status IN ('active', 'inactive')) DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(plant_id, location_code)
+    );
+    CREATE INDEX IF NOT EXISTS idx_cust_loc_customer ON customer_locations(customer_id);
+    CREATE INDEX IF NOT EXISTS idx_cust_loc_plant ON customer_locations(plant_id);
+
+    CREATE TABLE IF NOT EXISTS delivery_schedules (
+      id TEXT PRIMARY KEY,
+      plant_id TEXT NOT NULL REFERENCES plants(id) ON DELETE RESTRICT,
+      customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      location_id TEXT REFERENCES customer_locations(id) ON DELETE SET NULL,
+      rider_id TEXT REFERENCES riders(id) ON DELETE SET NULL,
+      frequency TEXT NOT NULL CHECK (frequency IN ('one_time', 'daily', 'weekly', 'selected_weekdays', 'specific_dates', 'custom')) DEFAULT 'daily',
+      weekdays_json TEXT NOT NULL DEFAULT '[]',
+      specific_dates_json TEXT NOT NULL DEFAULT '[]',
+      interval_days INTEGER NOT NULL DEFAULT 1,
+      start_date TEXT NOT NULL,
+      end_date TEXT,
+      preferred_time TEXT NOT NULL DEFAULT '',
+      water_qty INTEGER NOT NULL DEFAULT 1,
+      bottle_qty INTEGER NOT NULL DEFAULT 0,
+      priority TEXT NOT NULL CHECK (priority IN ('normal', 'urgent')) DEFAULT 'normal',
+      delivery_type TEXT NOT NULL DEFAULT 'daily',
+      bottle_requirement TEXT NOT NULL DEFAULT 'refill',
+      instructions TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'cancelled')) DEFAULT 'active',
+      created_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sched_plant_status ON delivery_schedules(plant_id, status);
+    CREATE INDEX IF NOT EXISTS idx_sched_customer ON delivery_schedules(customer_id);
+
+    CREATE TABLE IF NOT EXISTS delivery_status_history (
+      id TEXT PRIMARY KEY,
+      plant_id TEXT NOT NULL REFERENCES plants(id) ON DELETE RESTRICT,
+      delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+      previous_status TEXT,
+      new_status TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      changed_by TEXT,
+      changed_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_deliv_hist_delivery ON delivery_status_history(delivery_id);
+
+    CREATE TABLE IF NOT EXISTS other_income (
+      id TEXT PRIMARY KEY,
+      plant_id TEXT NOT NULL REFERENCES plants(id) ON DELETE RESTRICT,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Other',
+      amount REAL NOT NULL,
+      income_date TEXT NOT NULL,
+      payment_method TEXT NOT NULL DEFAULT 'cash',
+      received_from TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_by TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_other_income_plant_date ON other_income(plant_id, income_date);
+  `);
+
+  // Prevent duplicate scheduled delivery generation
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_unique_schedule_date
+    ON deliveries(plant_id, schedule_id, scheduled_date)
+    WHERE schedule_id IS NOT NULL;
+  `);
+
+  // Backfill sales.sale_source from channel
+  db.prepare(`UPDATE sales SET sale_source = 'home_delivery' WHERE channel = 'delivery' AND sale_source = 'counter'`).run();
+  db.prepare(`UPDATE sales SET updated_at = created_at WHERE updated_at = ''`).run();
+  db.prepare(`UPDATE expenses SET title = category WHERE title = ''`).run();
+
+  // Backfill employees.designation from role
+  const empRows = db.prepare(`SELECT id, role, designation FROM employees`).all() as Array<{ id: string; role: string; designation: string }>;
+  for (const e of empRows) {
+    if (!e.designation || e.designation === 'Other') {
+      const r = (e.role || '').toLowerCase();
+      let des = e.role || 'Other';
+      if (r.includes('rider')) des = 'Rider';
+      else if (r.includes('manager')) des = 'Manager';
+      else if (r.includes('account')) des = 'Accountant';
+      else if (r.includes('cashier')) des = 'Cashier';
+      else if (r.includes('operator')) des = 'Plant Operator';
+      else if (r.includes('delivery')) des = 'Delivery Staff';
+      else if (r.includes('sales')) des = 'Sales Staff';
+      db.prepare(`UPDATE employees SET designation = ? WHERE id = ?`).run(des, e.id);
+    }
+  }
+
+  // Non-destructive backfill: ensure every existing rider has a linked unified employee row
+  const riders = db.prepare(`SELECT * FROM riders`).all() as Array<{
+    id: string; plant_id: string; user_id: string | null; name: string; phone: string;
+    address: string; cnic: string; joining_date: string; salary: number; area: string;
+    profile_picture: string; status: string; created_at: string; updated_at: string;
+  }>;
+  for (const r of riders) {
+    const linked = db.prepare(`SELECT id FROM employees WHERE linked_rider_id = ?`).get(r.id) as { id: string } | undefined;
+    if (linked) continue;
+    // Try matching by user_id first so we don't duplicate
+    if (r.user_id) {
+      const byUser = db.prepare(`SELECT id FROM employees WHERE user_id = ? AND plant_id = ?`).get(r.user_id, r.plant_id) as { id: string } | undefined;
+      if (byUser) {
+        db.prepare(`UPDATE employees SET linked_rider_id = ?, designation = 'Rider', area = ?, cnic = ?, address = ?, profile_picture = ? WHERE id = ?`).run(
+          r.id, r.area || '', r.cnic || '', r.address || '', r.profile_picture || '', byUser.id
+        );
+        continue;
+      }
+    }
+    db.prepare(`
+      INSERT INTO employees (id, plant_id, user_id, name, role, designation, phone, email, address, profile_picture, area, cnic, linked_rider_id, salary, advance_balance, joining_date, status, notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'Rider', 'Rider', ?, '', ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Migrated from legacy rider record', ?, ?)
+    `).run(
+      newId('emp'), r.plant_id, r.user_id, r.name, r.phone, r.address || '', r.profile_picture || '',
+      r.area || '', r.cnic || '', r.id, r.salary || 0, r.joining_date || now.slice(0, 10), r.status || 'active', r.created_at || now, r.updated_at || now
+    );
+  }
+
+  // Backfill customer codes & default primary location per customer
+  const plants = db.prepare(`SELECT id FROM plants`).all() as Array<{ id: string }>;
+  for (const p of plants) {
+    const custs = db.prepare(`SELECT * FROM customers WHERE plant_id = ? ORDER BY created_at ASC`).all(p.id) as Array<{
+      id: string; name: string; phone: string; address: string; area: string; house_no: string;
+      landmark: string; maps_url: string; lat: number | null; lng: number | null;
+      customer_type: string; customer_code: string; short_name: string; special_instructions: string;
+    }>;
+    let cSeq = 0;
+    for (const c of custs) {
+      const m = /^CUS-(\d+)$/.exec(c.customer_code || '');
+      if (m) cSeq = Math.max(cSeq, Number(m[1]));
+    }
+    let lSeq = 0;
+    const locs = db.prepare(`SELECT location_code FROM customer_locations WHERE plant_id = ?`).all(p.id) as Array<{ location_code: string }>;
+    for (const l of locs) {
+      const m = /^LOC-(\d+)$/.exec(l.location_code || '');
+      if (m) lSeq = Math.max(lSeq, Number(m[1]));
+    }
+    for (const c of custs) {
+      if (!c.customer_code) {
+        cSeq += 1;
+        const code = `CUS-${String(cSeq).padStart(4, '0')}`;
+        db.prepare(`UPDATE customers SET customer_code = ?, short_name = CASE WHEN short_name = '' THEN ? ELSE short_name END WHERE id = ?`).run(
+          code, c.name, c.id
+        );
+      }
+      const existingLoc = db.prepare(`SELECT id FROM customer_locations WHERE customer_id = ? LIMIT 1`).get(c.id) as { id: string } | undefined;
+      if (!existingLoc) {
+        lSeq += 1;
+        const lCode = `LOC-${String(lSeq).padStart(4, '0')}`;
+        db.prepare(`
+          INSERT INTO customer_locations (id, plant_id, customer_id, location_code, label, short_name, location_type, address, area, house_no, landmark, contact_person, contact_phone, maps_url, lat, lng, instructions, is_primary, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'Primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)
+        `).run(
+          newId('loc'), p.id, c.id, lCode, c.short_name || c.name,
+          c.customer_type === 'office' ? 'office' : c.customer_type === 'shop' ? 'shop' : 'home',
+          c.address || '', c.area || '', c.house_no || '', c.landmark || '',
+          c.name, c.phone, c.maps_url || '', c.lat, c.lng, c.special_instructions || '', now, now
+        );
+      }
+    }
+  }
+}
+
+backupDatabaseOnce();
 initSchema();
+migrateSchemaV2();
+

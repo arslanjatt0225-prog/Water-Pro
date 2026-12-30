@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { db, newId, withTransaction } from '../db.ts';
 import { authenticate, DEFAULT_ROLE_PERMISSIONS, hashPassword, requireSuperAdmin } from '../auth.ts';
-import { addDaysISO, calculateSubscription, createNotification, getIntegrationStatus, logAudit, resolveDateRange, todayISO } from '../utils.ts';
+import { addDaysISO, calculateSubscription, createNotification, generateTempPassword, getIntegrationStatus, logAudit, resolveDateRange, todayISO } from '../utils.ts';
 import { createPasswordResetToken } from './auth.ts';
 
 export const superAdminRouter = Router();
@@ -34,7 +34,7 @@ superAdminRouter.get('/dashboard', (_req, res) => {
   `).get(today, in14Days) as { expired: number; trial: number; renewalsSoon: number };
 
   const userCount = db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number };
-  const riderCount = db.prepare(`SELECT COUNT(*) as c FROM riders`).get() as { c: number };
+  const riderCount = db.prepare(`SELECT COUNT(*) as c FROM employees WHERE designation IN ('Rider', 'Delivery Staff') AND status = 'active'`).get() as { c: number };
   const deliveryCount = db.prepare(`SELECT COUNT(*) as c FROM deliveries`).get() as { c: number };
   const salesOrderCount = db.prepare(`SELECT COUNT(*) as c FROM sales`).get() as { c: number };
   const pausedCount = db.prepare(`SELECT COUNT(*) as c FROM plants WHERE status = 'paused'`).get() as { c: number };
@@ -288,6 +288,8 @@ const createPlantSchema = z.object({
   city: z.string().trim().min(2).max(80),
   plan_id: z.string().min(1),
   billing_cycle: z.enum(['monthly', 'yearly']).default('monthly'),
+  duration_days: z.number().int().min(1).max(1095).optional(),
+  account_status: z.enum(['active', 'suspended', 'paused']).optional().default('active'),
   is_trial: z.boolean().optional().default(false),
   trial_days: z.number().int().min(1).max(60).optional().default(7),
   start_date: z.string().optional(),
@@ -318,8 +320,11 @@ superAdminRouter.post('/plants', (req, res) => {
     return;
   }
 
-  // Never generate/display plaintext passwords. If no initial password provided, issue a secure one-time password setup token.
-  const initialPasswordHash = d.admin_password ? hashPassword(d.admin_password) : hashPassword(newId('unusable') + Date.now());
+  // Always generate a unique, unpredictable temporary password when not manually supplied; require password change on first login.
+  const generatedTempPassword = d.admin_password ? null : generateTempPassword();
+  const initialPasswordPlain = d.admin_password || generatedTempPassword!;
+  const initialPasswordHash = hashPassword(initialPasswordPlain);
+  const mustChange = generatedTempPassword ? 1 : 1;
   const settings = db.prepare('SELECT default_grace_days FROM platform_settings WHERE id = 1').get() as { default_grace_days: number } | undefined;
 
   const created = withTransaction(() => {
@@ -330,8 +335,8 @@ superAdminRouter.post('/plants', (req, res) => {
 
     db.prepare(`
       INSERT INTO plants (id, name, owner_name, admin_email, phone, address, city, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
-    `).run(plantId, d.name, d.owner_name, email, d.phone, d.address, d.city, now, now);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(plantId, d.name, d.owner_name, email, d.phone, d.address, d.city, d.account_status, now, now);
 
     db.prepare(`
       INSERT INTO inventory (plant_id, opening_stock, new_bottle_stock, sold_bottles, filled_bottles, empty_plant_bottles, damaged_bottles, missing_bottles, updated_at)
@@ -339,9 +344,9 @@ superAdminRouter.post('/plants', (req, res) => {
     `).run(plantId, now);
 
     db.prepare(`
-      INSERT INTO users (id, plant_id, name, email, phone, password_hash, role, permissions_json, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'plant_admin', ?, 1, ?, ?)
-    `).run(userId, plantId, d.owner_name, email, d.phone, initialPasswordHash, JSON.stringify(DEFAULT_ROLE_PERMISSIONS.plant_admin), now, now);
+      INSERT INTO users (id, plant_id, name, email, phone, password_hash, role, permissions_json, is_active, must_change_password, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'plant_admin', ?, 1, ?, ?, ?)
+    `).run(userId, plantId, d.owner_name, email, d.phone, initialPasswordHash, JSON.stringify(DEFAULT_ROLE_PERMISSIONS.plant_admin), mustChange, now, now);
 
     const calc = calculateSubscription({
       monthlyPrice: plan.monthly_price,
@@ -354,12 +359,23 @@ superAdminRouter.post('/plants', (req, res) => {
       discountValue: d.discount_value,
     });
 
-    const subStatus = d.is_trial ? 'trial' : 'active';
+    const endDate = d.duration_days && !d.is_trial
+      ? addDaysISO(calc.startDate, d.duration_days)
+      : calc.endDate;
+
+    const subStatus = d.account_status === 'suspended'
+      ? 'suspended'
+      : d.account_status === 'paused'
+      ? 'paused'
+      : d.is_trial
+      ? 'trial'
+      : 'active';
+
     db.prepare(`
       INSERT INTO subscriptions (id, plant_id, plan_id, billing_cycle, status, start_date, end_date, next_renewal_date, grace_days, original_price, discount_type, discount_value, discount_amount, final_amount, notes, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      subId, plantId, plan.id, d.billing_cycle, subStatus, calc.startDate, calc.endDate, calc.nextRenewalDate,
+      subId, plantId, plan.id, d.billing_cycle, subStatus, calc.startDate, endDate, endDate,
       settings?.default_grace_days || 3, calc.originalPrice, d.discount_type, d.discount_value,
       calc.discountAmount, calc.finalAmount, d.notes, now, now
     );
@@ -367,39 +383,37 @@ superAdminRouter.post('/plants', (req, res) => {
     db.prepare(`
       INSERT INTO subscription_history (id, plant_id, subscription_id, action, previous_plan, new_plan, previous_end_date, new_end_date, previous_status, new_status, amount, discount_amount, notes, actor_id, actor_name, created_at)
       VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
-    `).run(newId('sh'), plantId, subId, d.is_trial ? 'trial_started' : 'created', plan.name, calc.endDate, subStatus, calc.finalAmount, calc.discountAmount, d.notes || 'Created by Super Admin', req.user!.id, req.user!.name, now);
+    `).run(newId('sh'), plantId, subId, d.is_trial ? 'trial_started' : 'created', plan.name, endDate, subStatus, calc.finalAmount, calc.discountAmount, d.notes || 'Created by Super Admin', req.user!.id, req.user!.name, now);
 
     if (!d.is_trial && d.record_payment && calc.finalAmount > 0) {
       db.prepare(`
         INSERT INTO subscription_payments (id, plant_id, subscription_id, amount, payment_method, status, period_start, period_end, notes, payment_date, created_by, created_at)
         VALUES (?, ?, ?, ?, ?, 'paid', ?, ?, 'Initial subscription payment', ?, ?, ?)
-      `).run(newId('sp'), plantId, subId, calc.finalAmount, d.payment_method, calc.startDate, calc.endDate, todayISO(), req.user!.id, now);
+      `).run(newId('sp'), plantId, subId, calc.finalAmount, d.payment_method, calc.startDate, endDate, todayISO(), req.user!.id, now);
     }
 
-    let setupToken: string | null = null;
-    if (!d.admin_password) {
-      setupToken = createPasswordResetToken(userId, req.user!.id).token;
-    }
-
-    return { plantId, userId, subId, setupToken };
+    return { plantId, userId, subId };
   });
 
+  // Never log plaintext passwords in audit logs or console!
   logAudit({
     plantId: created.plantId,
     actor: req.user!,
     action: 'plant.created',
     entityType: 'plant',
     entityId: created.plantId,
-    details: { name: d.name, plan: plan.name, cycle: d.billing_cycle },
+    details: { name: d.name, plan: plan.name, cycle: d.billing_cycle, account_status: d.account_status },
     ip: req.ip,
   });
 
   res.status(201).json({
     id: created.plantId,
-    setupToken: created.setupToken,
-    message: created.setupToken
-      ? 'Plant created. Share the one-time password setup token securely with the Plant Admin.'
-      : 'Plant created and admin account activated.',
+    adminEmail: email,
+    tempPassword: generatedTempPassword,
+    mustChangePassword: true,
+    message: generatedTempPassword
+      ? 'Plant created with a unique temporary password. Share it once securely with the Plant Admin — they will be required to change it on first login.'
+      : 'Plant created and admin account initialized (password change required on first login).',
   });
 });
 
@@ -522,6 +536,62 @@ superAdminRouter.patch('/users/:id/toggle-active', (req, res) => {
   }
   logAudit({ plantId: user.plant_id, actor: req.user!, action: next ? 'user.activated' : 'user.deactivated', entityType: 'user', entityId: user.id, ip: req.ip });
   res.json({ ok: true, is_active: next });
+});
+
+superAdminRouter.patch('/plants/:id/admin-email', (req, res) => {
+  const parsed = z.object({
+    email: z.string().trim().email().max(160),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a valid email address.' });
+    return;
+  }
+  const newEmail = parsed.data.email.toLowerCase();
+  const plant = db.prepare('SELECT id, admin_email FROM plants WHERE id = ?').get(req.params.id) as { id: string; admin_email: string } | undefined;
+  if (!plant) {
+    res.status(404).json({ error: 'Plant not found' });
+    return;
+  }
+  const adminUser = db.prepare(`SELECT id, email FROM users WHERE plant_id = ? AND role = 'plant_admin' LIMIT 1`).get(plant.id) as { id: string; email: string } | undefined;
+  if (!adminUser) {
+    res.status(404).json({ error: 'Plant Admin user not found' });
+    return;
+  }
+  const dup = db.prepare(`SELECT id FROM users WHERE email = ? AND id != ?`).get(newEmail, adminUser.id);
+  if (dup) {
+    res.status(409).json({ error: 'This email address is already in use by another account.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  withTransaction(() => {
+    db.prepare('UPDATE plants SET admin_email = ?, updated_at = ? WHERE id = ?').run(newEmail, now, plant.id);
+    db.prepare('UPDATE users SET email = ?, updated_at = ? WHERE id = ?').run(newEmail, now, adminUser.id);
+    db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ?').run(now, adminUser.id);
+  });
+  logAudit({ plantId: plant.id, actor: req.user!, action: 'plant.admin_email_changed', entityType: 'plant', entityId: plant.id, details: { from: adminUser.email, to: newEmail }, ip: req.ip });
+  res.json({ ok: true, email: newEmail });
+});
+
+superAdminRouter.post('/users/:id/reset-password', (req, res) => {
+  const user = db.prepare(`SELECT id, plant_id, email, name FROM users WHERE id = ? AND role != 'super_admin'`).get(req.params.id) as {
+    id: string; plant_id: string | null; email: string; name: string;
+  } | undefined;
+  if (!user) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+  const tempPassword = generateTempPassword();
+  const now = new Date().toISOString();
+  withTransaction(() => {
+    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, updated_at = ? WHERE id = ?').run(
+      hashPassword(tempPassword),
+      now,
+      user.id
+    );
+    db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ?').run(now, user.id);
+  });
+  logAudit({ plantId: user.plant_id, actor: req.user!, action: 'user.temp_password_issued', entityType: 'user', entityId: user.id, ip: req.ip });
+  res.json({ ok: true, email: user.email, name: user.name, tempPassword, mustChangePassword: true });
 });
 
 superAdminRouter.post('/users/:id/reset-link', (req, res) => {

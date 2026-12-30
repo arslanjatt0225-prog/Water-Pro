@@ -10,6 +10,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
   DollarSign,
   Edit3,
@@ -532,7 +533,9 @@ function SAPlants({
   const [createOpen, setCreateOpen] = useState(false);
   const [profilePlant, setProfilePlant] = useState<any>(null);
   const [confirmAction, setConfirmAction] = useState<{ plant: any; status: 'active' | 'suspended' } | null>(null);
-  const [setupTokenModal, setSetupTokenModal] = useState<{ title: string; token: string } | null>(null);
+  const [setupTokenModal, setSetupTokenModal] = useState<{ title: string; email?: string; secret: string; note: string } | null>(null);
+  const [editPlantForm, setEditPlantForm] = useState<{ id: string; name: string; owner_name: string; phone: string; city: string; address: string } | null>(null);
+  const [newAdminEmail, setNewAdminEmail] = useState('');
 
   const [form, setForm] = useState({
     name: '',
@@ -544,6 +547,8 @@ function SAPlants({
     address: '',
     plan_id: 'plan_professional',
     billing_cycle: 'monthly',
+    duration_days: 30,
+    account_status: 'active' as 'active' | 'paused' | 'suspended',
     is_trial: false,
     trial_days: 7,
     discount_type: 'none',
@@ -577,10 +582,11 @@ function SAPlants({
       const payload = {
         ...form,
         admin_password: form.admin_password.trim() || undefined,
+        duration_days: Number(form.duration_days) || undefined,
         trial_days: Number(form.trial_days),
         discount_value: Number(form.discount_value),
       };
-      const res = await apiFetch<{ setupToken: string | null; message: string }>('/api/super-admin/plants', {
+      const res = await apiFetch<{ id: string; adminEmail: string; tempPassword: string | null; message: string }>('/api/super-admin/plants', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
@@ -588,11 +594,16 @@ function SAPlants({
       setCreateOpen(false);
       setForm({
         name: '', owner_name: '', admin_email: '', admin_password: '', phone: '', city: '', address: '',
-        plan_id: plans[1]?.id || 'plan_professional', billing_cycle: 'monthly', is_trial: false,
-        trial_days: 7, discount_type: 'none', discount_value: 0, record_payment: false, payment_method: 'bank_transfer',
+        plan_id: plans[1]?.id || 'plan_professional', billing_cycle: 'monthly', duration_days: 30, account_status: 'active',
+        is_trial: false, trial_days: 7, discount_type: 'none', discount_value: 0, record_payment: false, payment_method: 'bank_transfer',
       });
-      if (res.setupToken) {
-        setSetupTokenModal({ title: 'One-Time Plant Admin Password Setup Token', token: res.setupToken });
+      if (res.tempPassword) {
+        setSetupTokenModal({
+          title: 'Temporary Plant Admin Password',
+          email: res.adminEmail,
+          secret: res.tempPassword,
+          note: 'Share this unique temporary password securely with the Plant Admin. It is shown ONLY ONCE and the admin will be forced to change it on first login.',
+        });
       }
       load();
     } catch (err: any) {
@@ -602,8 +613,65 @@ function SAPlants({
 
   async function openProfile(id: string) {
     try {
-      const data = await apiFetch(`/api/super-admin/plants/${id}`);
+      const data = await apiFetch<any>(`/api/super-admin/plants/${id}`);
       setProfilePlant(data);
+      setNewAdminEmail(data?.plant?.admin_email || '');
+      setEditPlantForm(null);
+    } catch (err: any) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function savePlantInfo(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editPlantForm) return;
+    try {
+      await apiFetch(`/api/super-admin/plants/${editPlantForm.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editPlantForm.name,
+          owner_name: editPlantForm.owner_name,
+          phone: editPlantForm.phone,
+          city: editPlantForm.city,
+          address: editPlantForm.address,
+        }),
+      });
+      toast('Plant details updated.', 'success');
+      await openProfile(editPlantForm.id);
+      load();
+    } catch (err: any) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function saveAdminEmail(e: React.FormEvent) {
+    e.preventDefault();
+    if (!profilePlant?.plant?.id) return;
+    try {
+      const res = await apiFetch<{ email: string }>(`/api/super-admin/plants/${profilePlant.plant.id}/admin-email`, {
+        method: 'PATCH',
+        body: JSON.stringify({ email: newAdminEmail.trim() }),
+      });
+      toast(`Admin email updated to ${res.email}. Active sessions signed out.`, 'success');
+      await openProfile(profilePlant.plant.id);
+      load();
+    } catch (err: any) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function issueAdminTempPassword(adminUser: any) {
+    try {
+      const res = await apiFetch<{ email: string; tempPassword: string }>(`/api/super-admin/users/${adminUser.id}/reset-password`, {
+        method: 'POST',
+      });
+      setSetupTokenModal({
+        title: `New Temporary Password · ${adminUser.name}`,
+        email: res.email,
+        secret: res.tempPassword,
+        note: 'All existing sessions for this admin have been revoked. Share this temporary password securely — it is shown ONLY ONCE and must be changed on next login.',
+      });
+      toast('Temporary password generated.', 'success');
     } catch (err: any) {
       toast(err.message, 'error');
     }
@@ -744,8 +812,8 @@ function SAPlants({
               <input type="email" className={inputCls} value={form.admin_email} onChange={(e) => setForm({ ...form, admin_email: e.target.value })} required />
             </div>
             <div>
-              <label className={labelCls}>Initial Password (optional — leave blank for setup token)</label>
-              <input type="password" className={inputCls} minLength={8} placeholder="Secure setup token if empty" value={form.admin_password} onChange={(e) => setForm({ ...form, admin_password: e.target.value })} />
+              <label className={labelCls}>Initial Password (optional — auto-generates unique temp password)</label>
+              <input type="password" className={inputCls} minLength={8} placeholder="Leave blank to auto-generate securely" value={form.admin_password} onChange={(e) => setForm({ ...form, admin_password: e.target.value })} />
             </div>
             <div>
               <label className={labelCls}>Contact Phone</label>
@@ -757,10 +825,10 @@ function SAPlants({
             </div>
           </div>
           <div>
-            <label className={labelCls}>Address</label>
+            <label className={labelCls}>Plant Address</label>
             <input className={inputCls} value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} />
           </div>
-          <div className="grid sm:grid-cols-3 gap-3.5 pt-2 border-t border-slate-100">
+          <div className="grid sm:grid-cols-4 gap-3.5 pt-2 border-t border-slate-100">
             <div>
               <label className={labelCls}>Subscription Plan</label>
               <select className={inputCls} value={form.plan_id} onChange={(e) => setForm({ ...form, plan_id: e.target.value })}>
@@ -771,39 +839,58 @@ function SAPlants({
             </div>
             <div>
               <label className={labelCls}>Billing Cycle</label>
-              <select className={inputCls} value={form.billing_cycle} onChange={(e) => setForm({ ...form, billing_cycle: e.target.value })}>
+              <select className={inputCls} value={form.billing_cycle} onChange={(e) => setForm({ ...form, billing_cycle: e.target.value, duration_days: e.target.value === 'yearly' ? 365 : 30 })}>
                 <option value="monthly">Monthly</option>
                 <option value="yearly">Yearly</option>
               </select>
             </div>
             <div>
-              <label className={labelCls}>Account Mode</label>
-              <select className={inputCls} value={form.is_trial ? 'trial' : 'paid'} onChange={(e) => setForm({ ...form, is_trial: e.target.value === 'trial' })}>
-                <option value="trial">Free Trial (7 days)</option>
-                <option value="paid">Paid Subscription</option>
+              <label className={labelCls}>Duration (Days)</label>
+              <input type="number" min={1} max={1095} className={inputCls} value={form.duration_days} onChange={(e) => setForm({ ...form, duration_days: Number(e.target.value) })} disabled={form.is_trial} />
+            </div>
+            <div>
+              <label className={labelCls}>Account Status</label>
+              <select className={inputCls} value={form.account_status} onChange={(e) => setForm({ ...form, account_status: e.target.value as any })}>
+                <option value="active">Active</option>
+                <option value="paused">Paused</option>
+                <option value="suspended">Suspended</option>
               </select>
             </div>
           </div>
-          {!form.is_trial && (
-            <div className="grid sm:grid-cols-3 gap-3.5">
-              <div>
-                <label className={labelCls}>Discount Type</label>
-                <select className={inputCls} value={form.discount_type} onChange={(e) => setForm({ ...form, discount_type: e.target.value })}>
-                  <option value="none">No Discount</option>
-                  <option value="percentage">Percentage (%)</option>
-                  <option value="fixed">Fixed (PKR)</option>
-                </select>
-              </div>
-              <div>
-                <label className={labelCls}>Discount Value</label>
-                <input type="number" min={0} className={inputCls} value={form.discount_value} onChange={(e) => setForm({ ...form, discount_value: Number(e.target.value) })} />
-              </div>
-              <label className="flex items-center gap-2 text-xs text-slate-700 pt-6">
-                <input type="checkbox" checked={form.record_payment} onChange={(e) => setForm({ ...form, record_payment: e.target.checked })} />
-                Mark initial payment received
-              </label>
+          <div className="grid sm:grid-cols-4 gap-3.5">
+            <div>
+              <label className={labelCls}>Account Mode</label>
+              <select className={inputCls} value={form.is_trial ? 'trial' : 'paid'} onChange={(e) => setForm({ ...form, is_trial: e.target.value === 'trial' })}>
+                <option value="paid">Paid Subscription</option>
+                <option value="trial">Free Trial ({form.trial_days}d)</option>
+              </select>
             </div>
-          )}
+            {!form.is_trial ? (
+              <>
+                <div>
+                  <label className={labelCls}>Discount Type</label>
+                  <select className={inputCls} value={form.discount_type} onChange={(e) => setForm({ ...form, discount_type: e.target.value })}>
+                    <option value="none">No Discount</option>
+                    <option value="percentage">Percentage (%)</option>
+                    <option value="fixed">Fixed (PKR)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className={labelCls}>Discount Value</label>
+                  <input type="number" min={0} className={inputCls} value={form.discount_value} onChange={(e) => setForm({ ...form, discount_value: Number(e.target.value) })} />
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-700 pt-6">
+                  <input type="checkbox" checked={form.record_payment} onChange={(e) => setForm({ ...form, record_payment: e.target.checked })} />
+                  Payment received
+                </label>
+              </>
+            ) : (
+              <div>
+                <label className={labelCls}>Trial Days</label>
+                <input type="number" min={1} max={60} className={inputCls} value={form.trial_days} onChange={(e) => setForm({ ...form, trial_days: Number(e.target.value) })} />
+              </div>
+            )}
+          </div>
           <div className="flex justify-end gap-2 pt-3">
             <button type="button" onClick={() => setCreateOpen(false)} className={btnSecondaryCls}>Cancel</button>
             <button type="submit" className={btnPrimaryCls}>Create Plant</button>
@@ -812,7 +899,7 @@ function SAPlants({
       </Modal>
 
       {/* Profile Modal */}
-      <Modal open={!!profilePlant} title={profilePlant?.plant?.name || 'Plant Profile'} subtitle={`${profilePlant?.plant?.city || ''} · ${profilePlant?.plant?.admin_email || ''}`} onClose={() => setProfilePlant(null)} maxWidth="max-w-3xl">
+      <Modal open={!!profilePlant} title={profilePlant?.plant?.name || 'Plant Profile'} subtitle={`${profilePlant?.plant?.city || ''} · ${profilePlant?.plant?.admin_email || ''}`} onClose={() => { setProfilePlant(null); setEditPlantForm(null); }} maxWidth="max-w-3xl">
         {profilePlant && (
           <div className="space-y-5">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
@@ -821,6 +908,71 @@ function SAPlants({
               <div className="bg-slate-50 rounded-xl p-3"><div className="text-xs text-slate-500">Deliveries</div><div className="text-lg font-bold tabular-nums">{profilePlant.activity.deliveries_count}</div></div>
               <div className="bg-slate-50 rounded-xl p-3"><div className="text-xs text-slate-500">Sales Total</div><div className="text-base font-bold tabular-nums">{formatPKR(profilePlant.activity.sales_total)}</div></div>
             </div>
+
+            <div className="border-t border-slate-100 pt-4">
+              <div className="flex items-center justify-between mb-2">
+                <h4 className="text-xs font-semibold text-slate-500">Plant Information</h4>
+                {!editPlantForm && (
+                  <button
+                    type="button"
+                    onClick={() => setEditPlantForm({
+                      id: profilePlant.plant.id,
+                      name: profilePlant.plant.name || '',
+                      owner_name: profilePlant.plant.owner_name || '',
+                      phone: profilePlant.plant.phone || '',
+                      city: profilePlant.plant.city || '',
+                      address: profilePlant.plant.address || '',
+                    })}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" /> Edit Details
+                  </button>
+                )}
+              </div>
+              {editPlantForm ? (
+                <form onSubmit={savePlantInfo} className="grid sm:grid-cols-2 gap-3 bg-slate-50 p-3.5 rounded-xl">
+                  <div><label className={labelCls}>Plant Name</label><input className={inputCls} value={editPlantForm.name} onChange={(e) => setEditPlantForm({ ...editPlantForm, name: e.target.value })} required /></div>
+                  <div><label className={labelCls}>Owner Name</label><input className={inputCls} value={editPlantForm.owner_name} onChange={(e) => setEditPlantForm({ ...editPlantForm, owner_name: e.target.value })} required /></div>
+                  <div><label className={labelCls}>Phone</label><input className={inputCls} value={editPlantForm.phone} onChange={(e) => setEditPlantForm({ ...editPlantForm, phone: e.target.value })} required /></div>
+                  <div><label className={labelCls}>City</label><input className={inputCls} value={editPlantForm.city} onChange={(e) => setEditPlantForm({ ...editPlantForm, city: e.target.value })} required /></div>
+                  <div className="sm:col-span-2"><label className={labelCls}>Address</label><input className={inputCls} value={editPlantForm.address} onChange={(e) => setEditPlantForm({ ...editPlantForm, address: e.target.value })} /></div>
+                  <div className="sm:col-span-2 flex justify-end gap-2">
+                    <button type="button" onClick={() => setEditPlantForm(null)} className={btnSecondaryCls}>Cancel</button>
+                    <button type="submit" className={btnPrimaryCls}>Save Plant</button>
+                  </div>
+                </form>
+              ) : (
+                <div className="text-xs text-slate-600 grid sm:grid-cols-2 gap-2">
+                  <div>Owner: <strong className="text-[#172033]">{profilePlant.plant.owner_name}</strong></div>
+                  <div>Phone: <strong className="text-[#172033]">{profilePlant.plant.phone}</strong></div>
+                  <div className="sm:col-span-2">Address: <strong className="text-[#172033]">{profilePlant.plant.address || '—'}</strong></div>
+                </div>
+              )}
+            </div>
+
+            <div className="border-t border-slate-100 pt-4 space-y-2.5">
+              <h4 className="text-xs font-semibold text-slate-500">Admin Credentials &amp; Security</h4>
+              <form onSubmit={saveAdminEmail} className="flex flex-wrap items-end gap-2">
+                <div className="flex-1 min-w-[200px]">
+                  <label className={labelCls}>Plant Admin Login Email</label>
+                  <input type="email" className={inputCls} value={newAdminEmail} onChange={(e) => setNewAdminEmail(e.target.value)} required />
+                </div>
+                <button type="submit" className={btnSecondaryCls}>Update Email</button>
+              </form>
+              {(profilePlant.admins || []).map((adm: any) => (
+                <div key={adm.id} className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-3 py-2 rounded-xl text-xs">
+                  <div><strong className="text-[#172033]">{adm.name}</strong> · {adm.email}</div>
+                  <button
+                    type="button"
+                    onClick={() => issueAdminTempPassword(adm)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-[#2563EB] bg-white border border-blue-200 rounded-lg hover:bg-blue-50 cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" /> Reset Temp Password
+                  </button>
+                </div>
+              ))}
+            </div>
+
             <div className="border-t border-slate-100 pt-4">
               <h4 className="text-xs font-semibold text-slate-500 mb-2">Subscription Details</h4>
               <div className="text-sm text-[#172033]">
@@ -843,14 +995,26 @@ function SAPlants({
       </Modal>
 
       <Modal open={!!setupTokenModal} title={setupTokenModal?.title || ''} onClose={() => setSetupTokenModal(null)} maxWidth="max-w-lg">
-        <p className="text-xs text-slate-600 mb-3">
-          Copy and deliver this one-time token securely to the administrator. It expires in 24 hours and is never stored in plaintext.
-        </p>
-        <div className="p-3 bg-slate-100 rounded-xl font-mono text-xs break-all select-all text-[#172033]">
-          {setupTokenModal?.token}
+        <p className="text-xs text-slate-600 mb-3">{setupTokenModal?.note}</p>
+        {setupTokenModal?.email && (
+          <div className="text-xs text-slate-700 mb-2">
+            Login Email: <strong className="font-mono">{setupTokenModal.email}</strong>
+          </div>
+        )}
+        <div className="flex items-center justify-between gap-2 p-3 bg-slate-100 rounded-xl font-mono text-sm font-bold break-all select-all text-[#0A204C]">
+          <span>{setupTokenModal?.secret}</span>
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard?.writeText(setupTokenModal?.secret || '').then(() => toast('Copied to clipboard.', 'success')).catch(() => {});
+            }}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-sans font-semibold bg-white border border-slate-200 rounded-lg hover:bg-blue-50 text-[#0066E6] cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" /> Copy
+          </button>
         </div>
         <div className="flex justify-end mt-4">
-          <button type="button" onClick={() => setSetupTokenModal(null)} className={btnPrimaryCls}>Done</button>
+          <button type="button" onClick={() => setSetupTokenModal(null)} className={btnPrimaryCls}>I&apos;ve Saved It</button>
         </div>
       </Modal>
 
@@ -876,7 +1040,7 @@ function SAAdmins({ search }: { search: string }) {
   const { toast } = useToast();
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [tokenInfo, setTokenInfo] = useState<{ name: string; token: string } | null>(null);
+  const [tokenInfo, setTokenInfo] = useState<{ name: string; email?: string; secret: string; note: string } | null>(null);
 
   async function load() {
     setLoading(true);
@@ -900,8 +1064,14 @@ function SAAdmins({ search }: { search: string }) {
 
   async function issueReset(u: any) {
     try {
-      const res = await apiFetch<{ token: string }>(`/api/super-admin/users/${u.id}/reset-link`, { method: 'POST' });
-      setTokenInfo({ name: u.name, token: res.token });
+      const res = await apiFetch<{ email: string; tempPassword: string }>(`/api/super-admin/users/${u.id}/reset-password`, { method: 'POST' });
+      setTokenInfo({
+        name: u.name,
+        email: res.email,
+        secret: res.tempPassword,
+        note: 'All existing sessions were revoked. Share this temporary password once securely — the user must change it on next login.',
+      });
+      toast('Temporary password generated.', 'success');
     } catch (err: any) {
       toast(err.message, 'error');
     }
@@ -911,7 +1081,7 @@ function SAAdmins({ search }: { search: string }) {
 
   return (
     <div className="space-y-5">
-      <PageHeader title="Plant Admin Accounts" subtitle="Manage login access and issue secure one-time password reset tokens." />
+      <PageHeader title="Plant Admin Accounts" subtitle="Manage login access and issue secure one-time temporary passwords." />
       {loading ? <TableSkeleton /> : (
         <div className={tableWrapCls}>
           <table className="w-full text-sm">
@@ -936,7 +1106,7 @@ function SAAdmins({ search }: { search: string }) {
                   <td className="py-3 px-4"><StatusText value={u.is_active ? 'active' : 'inactive'} /></td>
                   <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
                     <button type="button" onClick={() => issueReset(u)} className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#2563EB] hover:bg-blue-50 active:scale-95 rounded-lg transition-all cursor-pointer">
-                      <KeyRound className="w-3.5 h-3.5" /> Reset Token
+                      <KeyRound className="w-3.5 h-3.5" /> Reset Password
                     </button>
                     <button type="button" onClick={() => toggleActive(u.id)} className={`px-2.5 py-1 text-xs font-semibold rounded-lg active:scale-95 transition-all cursor-pointer ${u.is_active ? 'text-rose-600 hover:bg-rose-50' : 'text-[#16A34A] hover:bg-emerald-50'}`}>
                       {u.is_active ? 'Deactivate' : 'Activate'}
@@ -948,9 +1118,23 @@ function SAAdmins({ search }: { search: string }) {
           </table>
         </div>
       )}
-      <Modal open={!!tokenInfo} title={`Reset Token for ${tokenInfo?.name || ''}`} onClose={() => setTokenInfo(null)} maxWidth="max-w-lg">
-        <p className="text-xs text-slate-600 mb-3">Provide this one-time token to the user so they can set a new password via "Have a setup / reset token?" on the login page.</p>
-        <div className="p-3 bg-slate-100 rounded-xl font-mono text-xs break-all select-all">{tokenInfo?.token}</div>
+      <Modal open={!!tokenInfo} title={`Temporary Password for ${tokenInfo?.name || ''}`} onClose={() => setTokenInfo(null)} maxWidth="max-w-lg">
+        <p className="text-xs text-slate-600 mb-3">{tokenInfo?.note}</p>
+        {tokenInfo?.email && (
+          <div className="text-xs text-slate-700 mb-2">Login Email: <strong className="font-mono">{tokenInfo.email}</strong></div>
+        )}
+        <div className="flex items-center justify-between gap-2 p-3 bg-slate-100 rounded-xl font-mono text-sm font-bold break-all select-all text-[#0A204C]">
+          <span>{tokenInfo?.secret}</span>
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard?.writeText(tokenInfo?.secret || '').then(() => toast('Copied to clipboard.', 'success')).catch(() => {});
+            }}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-sans font-semibold bg-white border border-slate-200 rounded-lg hover:bg-blue-50 text-[#0066E6] cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" /> Copy
+          </button>
+        </div>
       </Modal>
     </div>
   );

@@ -3,8 +3,6 @@ import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowRight,
   BarChart3,
-  Building2,
-  Check,
   Eye,
   EyeOff,
   Leaf,
@@ -15,7 +13,6 @@ import {
   User,
 } from 'lucide-react';
 import { apiFetch, setAccessToken } from '../lib/api';
-import { formatPKR } from '../lib/format';
 import { useToast } from '../components/ui';
 import { AuthOuterWaterDecorations } from '../components/AuthOuterWaterDecorations';
 
@@ -29,6 +26,7 @@ export interface AuthSession {
     phone: string;
     role: 'super_admin' | 'plant_admin' | 'manager' | 'accountant' | 'rider' | 'staff';
     permissions: string[];
+    mustChangePassword?: boolean;
   };
   plant: any;
   subscription: any;
@@ -145,18 +143,16 @@ function PasswordToggle({ show, onToggle }: { show: boolean; onToggle: () => voi
 export function AuthPage({
   needsSetup,
   platformName,
-  trialDays,
-  plans,
   onAuthenticated,
 }: {
   needsSetup: boolean;
   platformName: string;
-  trialDays: number;
-  plans: Array<{ id: string; code: string; name: string; description: string; monthly_price: number; features: string[] }>;
+  trialDays?: number;
+  plans?: Array<{ id: string; code: string; name: string; description: string; monthly_price: number; features: string[] }>;
   onAuthenticated: (session: AuthSession) => void;
 }) {
   const { toast } = useToast();
-  const [mode, setMode] = useState<'setup' | 'login' | 'register' | 'forgot' | 'reset'>(needsSetup ? 'setup' : 'login');
+  const [mode, setMode] = useState<'setup' | 'login' | 'forgot' | 'reset'>(needsSetup ? 'setup' : 'login');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -172,16 +168,6 @@ export function AuthPage({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
-
-  // Plant registration state
-  const [plantName, setPlantName] = useState('');
-  const [ownerName, setOwnerName] = useState('');
-  const [regEmail, setRegEmail] = useState('');
-  const [regPhone, setRegPhone] = useState('');
-  const [regCity, setRegCity] = useState('');
-  const [regAddress, setRegAddress] = useState('');
-  const [regPassword, setRegPassword] = useState('');
-  const [planCode, setPlanCode] = useState<'BASIC' | 'PROFESSIONAL' | 'ENTERPRISE'>('PROFESSIONAL');
 
   // Reset password state
   const [resetToken, setResetToken] = useState('');
@@ -227,34 +213,6 @@ export function AuthPage({
       onAuthenticated(data);
     } catch (err: any) {
       setError(err.message || 'Invalid credentials');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleRegister(e: React.FormEvent) {
-    e.preventDefault();
-    setError('');
-    setLoading(true);
-    try {
-      const data = await apiFetch<AuthSession>('/api/auth/register-plant', {
-        method: 'POST',
-        body: JSON.stringify({
-          plantName,
-          ownerName,
-          email: regEmail,
-          phone: regPhone,
-          city: regCity,
-          address: regAddress,
-          password: regPassword,
-          planCode,
-        }),
-      });
-      setAccessToken(data.accessToken);
-      toast(`Plant registered! Your ${trialDays}-day free trial is active.`, 'success');
-      onAuthenticated(data);
-    } catch (err: any) {
-      setError(err.message || 'Registration failed');
     } finally {
       setLoading(false);
     }
@@ -661,128 +619,22 @@ export function AuthPage({
                       Sign in with Google
                     </button>
 
-                    {/* Footer Links */}
-                    <div className="mt-4 text-center space-y-1 text-[11.5px] text-[#1A2D50]">
-                      <div>
-                        Don&apos;t have an account?{' '}
-                        <button
-                          type="button"
-                          onClick={() => { setError(''); setMode('register'); }}
-                          className="text-[#0066E6] hover:text-[#004BB5] font-bold hover:underline cursor-pointer"
-                        >
-                          Sign Up
-                        </button>
+                    {/* Footer Note — Centralized Provisioning (no public signup) */}
+                    <div className="mt-4 text-center space-y-1.5 text-[11.5px] text-[#1A2D50]">
+                      <div className="text-[11px] text-[#5A6E8C] leading-snug">
+                        Plant &amp; staff accounts are issued exclusively by the Super Admin.
                       </div>
                       <div>
                         <button
                           type="button"
                           onClick={() => {
-                            toast('Need an account? Ask your WaterPro administrator to invite you or create your credentials.', 'info');
+                            toast('Need an account? Ask the Super Admin or your Plant Administrator to create your credentials.', 'info');
                           }}
-                          className="text-[11px] font-medium text-[#5A6E8C] hover:text-[#0066E6] hover:underline transition-colors cursor-pointer"
+                          className="text-[11px] font-semibold text-[#0066E6] hover:text-[#004BB5] hover:underline transition-colors cursor-pointer"
                         >
                           Contact Administrator
                         </button>
                       </div>
-                    </div>
-                  </motion.div>
-                )}
-
-                {mode === 'register' && (
-                  <motion.div key="register" {...cardMotion}>
-                    <div className="flex items-center gap-1.5 text-[#0066E6] mb-1">
-                      <Building2 className="w-4 h-4" />
-                      <span className="text-xs font-semibold">{trialDays}-Day Free Trial</span>
-                    </div>
-                    <h2 className="text-[21px] font-extrabold tracking-tight text-[#0A1D4E]">Sign Up</h2>
-                    <p className="text-[11px] text-[#354B70] mt-0.5 mb-2.5">
-                      Register your water filtration plant on {brandLabel}.
-                    </p>
-
-                    {error && (
-                      <div className="mb-3 px-3.5 py-2 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-xl">
-                        {error}
-                      </div>
-                    )}
-
-                    <form onSubmit={handleRegister} className="space-y-2.5">
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <div>
-                          <label className={modalLabelCls}>Plant Name</label>
-                          <input className={modalInputCls} placeholder="Crystal Pure" value={plantName} onChange={(e) => setPlantName(e.target.value)} required />
-                        </div>
-                        <div>
-                          <label className={modalLabelCls}>Owner Name</label>
-                          <input className={modalInputCls} placeholder="Usman Ali" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} required />
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <div>
-                          <label className={modalLabelCls}>Phone</label>
-                          <input className={modalInputCls} placeholder="0300-1234567" value={regPhone} onChange={(e) => setRegPhone(e.target.value)} required />
-                        </div>
-                        <div>
-                          <label className={modalLabelCls}>City</label>
-                          <input className={modalInputCls} placeholder="Lahore" value={regCity} onChange={(e) => setRegCity(e.target.value)} required />
-                        </div>
-                      </div>
-                      <div>
-                        <label className={modalLabelCls}>Address</label>
-                        <input className={modalInputCls} placeholder="Block B, Main Boulevard" value={regAddress} onChange={(e) => setRegAddress(e.target.value)} />
-                      </div>
-                      <div>
-                        <label className={modalLabelCls}>Email Address</label>
-                        <input type="email" className={modalInputCls} placeholder="owner@waterplant.com" value={regEmail} onChange={(e) => setRegEmail(e.target.value)} required />
-                      </div>
-                      <div>
-                        <label className={modalLabelCls}>Password (min. 8 characters)</label>
-                        <input type="password" className={modalInputCls} value={regPassword} onChange={(e) => setRegPassword(e.target.value)} minLength={8} required />
-                      </div>
-
-                      {plans.length > 0 && (
-                        <div>
-                          <label className={modalLabelCls}>Select Plan ({trialDays} Days Free)</label>
-                          <div className="grid grid-cols-3 gap-1.5">
-                            {plans.map((pl) => {
-                              const active = planCode === pl.code;
-                              return (
-                                <button
-                                  key={pl.id}
-                                  type="button"
-                                  onClick={() => setPlanCode(pl.code as any)}
-                                  className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
-                                    active
-                                      ? 'border-[#0066E6] bg-[#EFF6FF] shadow-xs'
-                                      : 'border-[#DCE5F2] hover:border-[#9EC2F5] bg-white'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between gap-1">
-                                    <span className="text-[11px] font-bold text-[#0A1D4E] truncate">{pl.name}</span>
-                                    {active && <Check className="w-3 h-3 text-[#0066E6] shrink-0" />}
-                                  </div>
-                                  <div className="text-[10px] text-[#5A6E8C] tabular-nums">{formatPKR(pl.monthly_price)}/mo</div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      <button type="submit" disabled={loading} className={`${authPrimaryBtnCls} h-11 mt-1`}>
-                        {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                        {loading ? 'Creating Account...' : 'Start Free Trial'}
-                      </button>
-                    </form>
-
-                    <div className="mt-4 text-center text-[12px] text-[#1A2D50]">
-                      Already have an account?{' '}
-                      <button
-                        type="button"
-                        onClick={() => { setError(''); setMode('login'); }}
-                        className="text-[#0066E6] font-bold hover:underline cursor-pointer"
-                      >
-                        Back to Sign in
-                      </button>
                     </div>
                   </motion.div>
                 )}
