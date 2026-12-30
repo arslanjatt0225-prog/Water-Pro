@@ -15,6 +15,7 @@ import {
   ensureLinkedRiderForEmployee,
   EXPENSE_CATEGORIES,
   EMPLOYEE_DESIGNATIONS,
+  findUserByPhone,
   generateTempPassword,
   getIntegrationStatus,
   isSafeHttpUrl,
@@ -24,6 +25,8 @@ import {
   nextInvoiceNo,
   nextLocationCode,
   nextOrderNo,
+  normalizeEmail,
+  normalizePhone,
   recordLedgerEntry,
   resolveDateRange,
   RIDER_DESIGNATIONS,
@@ -2309,13 +2312,17 @@ plantRouter.post('/employees', requirePermission('manage_employees'), (req, res)
     const result = withTransaction(() => {
       let userId: string | null = null;
       let tempPassword: string | null = null;
-      const loginEmail = (d.login_email || d.email || '').trim().toLowerCase();
+      const loginEmail = normalizeEmail(d.login_email || d.email || '');
+      const normPhone = normalizePhone(d.phone);
       if (d.create_login) {
         if (!loginEmail) {
           throw new Error('Provide an email address to enable login access.');
         }
-        if (db.prepare('SELECT id FROM users WHERE email = ?').get(loginEmail)) {
+        if (db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(loginEmail)) {
           throw new Error('A login account with this email already exists.');
+        }
+        if (normPhone.length >= 7 && findUserByPhone(normPhone)) {
+          throw new Error('A login account with this mobile number already exists.');
         }
         userId = newId('usr');
         const safePerms = (d.permissions && d.permissions.length > 0 ? d.permissions : DEFAULT_ROLE_PERMISSIONS[mappedRole]).filter((p): p is typeof ALL_PERMISSIONS[number] =>
@@ -2328,7 +2335,7 @@ plantRouter.post('/employees', requirePermission('manage_employees'), (req, res)
         db.prepare(`
           INSERT INTO users (id, plant_id, name, email, phone, password_hash, role, permissions_json, is_active, must_change_password, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(userId, pid, d.name, loginEmail, d.phone, pwHash, mappedRole, JSON.stringify(safePerms), d.status === 'active' ? 1 : 0, tempPassword ? 1 : 1, now, now);
+        `).run(userId, pid, d.name, loginEmail, normPhone || d.phone, pwHash, mappedRole, JSON.stringify(safePerms), d.status === 'active' ? 1 : 0, 1, now, now);
       }
 
       const empId = newId('emp');
@@ -2339,7 +2346,7 @@ plantRouter.post('/employees', requirePermission('manage_employees'), (req, res)
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        empId, pid, userId, d.name, mappedRole, d.designation, d.phone, d.email || loginEmail,
+        empId, pid, userId, d.name, mappedRole, d.designation, normPhone || d.phone, d.email || loginEmail,
         d.address, d.profile_picture, d.area, d.cnic, d.salary, d.joining_date || todayISO(),
         d.status, d.notes, now, now
       );
@@ -2400,22 +2407,40 @@ plantRouter.put('/employees/:id', requirePermission('manage_employees'), (req, r
     const out = withTransaction(() => {
       let userId = (existing.user_id as string | null) || null;
       let tempPassword: string | null = null;
-      const loginEmail = (d.login_email || d.email || '').trim().toLowerCase();
+      const loginEmail = normalizeEmail(d.login_email || d.email || '');
+      const normPhone = normalizePhone(d.phone);
 
       if (userId) {
+        if (normPhone.length >= 7 && findUserByPhone(normPhone, userId)) {
+          throw new Error('A login account with this mobile number already exists.');
+        }
+        const nextEmail = d.login_email ? normalizeEmail(d.login_email) : '';
+        if (nextEmail && db.prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?').get(nextEmail, userId)) {
+          throw new Error('A login account with this email already exists.');
+        }
         const safePerms = (d.permissions && d.permissions.length > 0 ? d.permissions : DEFAULT_ROLE_PERMISSIONS[mappedRole]).filter((p): p is typeof ALL_PERMISSIONS[number] =>
           (ALL_PERMISSIONS as readonly string[]).includes(p)
         );
-        db.prepare(`
-          UPDATE users SET name = ?, phone = ?, role = ?, permissions_json = ?, is_active = ?, updated_at = ?
-          WHERE id = ? AND plant_id = ?
-        `).run(d.name, d.phone, mappedRole, JSON.stringify(safePerms), d.status === 'active' ? 1 : 0, now, userId, pid);
+        if (nextEmail) {
+          db.prepare(`
+            UPDATE users SET name = ?, email = ?, phone = ?, role = ?, permissions_json = ?, is_active = ?, updated_at = ?
+            WHERE id = ? AND plant_id = ?
+          `).run(d.name, nextEmail, normPhone || d.phone, mappedRole, JSON.stringify(safePerms), d.status === 'active' ? 1 : 0, now, userId, pid);
+        } else {
+          db.prepare(`
+            UPDATE users SET name = ?, phone = ?, role = ?, permissions_json = ?, is_active = ?, updated_at = ?
+            WHERE id = ? AND plant_id = ?
+          `).run(d.name, normPhone || d.phone, mappedRole, JSON.stringify(safePerms), d.status === 'active' ? 1 : 0, now, userId, pid);
+        }
         if (d.status !== 'active') {
           db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ?').run(now, userId);
         }
       } else if (d.create_login && loginEmail) {
-        if (db.prepare('SELECT id FROM users WHERE email = ?').get(loginEmail)) {
+        if (db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(loginEmail)) {
           throw new Error('A login account with this email already exists.');
+        }
+        if (normPhone.length >= 7 && findUserByPhone(normPhone)) {
+          throw new Error('A login account with this mobile number already exists.');
         }
         userId = newId('usr');
         tempPassword = d.login_password ? null : generateTempPassword();
@@ -2425,7 +2450,7 @@ plantRouter.put('/employees/:id', requirePermission('manage_employees'), (req, r
         db.prepare(`
           INSERT INTO users (id, plant_id, name, email, phone, password_hash, role, permissions_json, is_active, must_change_password, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(userId, pid, d.name, loginEmail, d.phone, hashPassword(d.login_password || tempPassword!), mappedRole, JSON.stringify(safePerms), d.status === 'active' ? 1 : 0, 1, now, now);
+        `).run(userId, pid, d.name, loginEmail, normPhone || d.phone, hashPassword(d.login_password || tempPassword!), mappedRole, JSON.stringify(safePerms), d.status === 'active' ? 1 : 0, 1, now, now);
       }
 
       db.prepare(`
@@ -2435,7 +2460,7 @@ plantRouter.put('/employees/:id', requirePermission('manage_employees'), (req, r
           salary = ?, joining_date = ?, status = ?, notes = ?, updated_at = ?
         WHERE id = ? AND plant_id = ?
       `).run(
-        userId, d.name, mappedRole, d.designation, d.phone, d.email, d.address,
+        userId, d.name, mappedRole, d.designation, normPhone || d.phone, d.email || loginEmail, d.address,
         d.profile_picture, d.area, d.cnic, d.salary, d.joining_date || String(existing.joining_date || todayISO()),
         d.status, d.notes, now, req.params.id, pid
       );

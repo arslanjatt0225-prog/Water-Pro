@@ -12,10 +12,7 @@ import { UserPanelApp } from './pages/UserPanelApp';
 import { RiderPortal } from './pages/RiderPortal';
 
 interface PlatformStatus {
-  needsSetup: boolean;
   platformName: string;
-  trialDays: number;
-  plans: Array<{ id: string; code: string; name: string; description: string; monthly_price: number; features: string[] }>;
 }
 
 function ForcePasswordChangeScreen({
@@ -160,10 +157,7 @@ function ForcePasswordChangeScreen({
 function AppInner() {
   const [booting, setBooting] = useState(true);
   const [status, setStatus] = useState<PlatformStatus>({
-    needsSetup: false,
     platformName: 'WaterPro SaaS',
-    trialDays: 7,
-    plans: [],
   });
   const [session, setSession] = useState<AuthSession | null>(null);
 
@@ -175,18 +169,20 @@ function AppInner() {
 
     async function boot() {
       try {
-        const st = await apiFetch<PlatformStatus>('/api/auth/status', {}, false);
-        setStatus(st);
-        if (!st.needsSetup) {
-          try {
-            const refreshed = await apiFetch<AuthSession>('/api/auth/refresh', { method: 'POST' }, false);
-            if (refreshed?.accessToken) {
-              setAccessToken(refreshed.accessToken);
-              setSession(refreshed);
-            }
-          } catch {
-            // No active cookie session — show login screen
+        try {
+          const st = await apiFetch<PlatformStatus>('/api/auth/status', {}, false);
+          if (st?.platformName) setStatus(st);
+        } catch {
+          // ignore status fetch error
+        }
+        try {
+          const refreshed = await apiFetch<AuthSession>('/api/auth/refresh', { method: 'POST' }, false);
+          if (refreshed?.accessToken) {
+            setAccessToken(refreshed.accessToken);
+            setSession(refreshed);
           }
+        } catch {
+          // No active cookie session — show single login screen
         }
       } finally {
         setBooting(false);
@@ -203,12 +199,6 @@ function AppInner() {
     }
     setAccessToken(null);
     setSession(null);
-    try {
-      const st = await apiFetch<PlatformStatus>('/api/auth/status', {}, false);
-      setStatus(st);
-    } catch {
-      // ignore
-    }
   }
 
   if (booting) {
@@ -235,14 +225,8 @@ function AppInner() {
   if (!session) {
     return (
       <AuthPage
-        needsSetup={status.needsSetup}
         platformName={status.platformName}
-        trialDays={status.trialDays}
-        plans={status.plans}
-        onAuthenticated={(s) => {
-          setStatus((prev) => ({ ...prev, needsSetup: false }));
-          setSession(s);
-        }}
+        onAuthenticated={(s) => setSession(s)}
       />
     );
   }

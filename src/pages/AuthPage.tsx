@@ -93,29 +93,6 @@ function WaterProDroplet({ className = 'w-11 h-11' }: { className?: string }) {
   );
 }
 
-function GoogleIcon() {
-  return (
-    <svg viewBox="0 0 24 24" className="w-[17px] h-[17px] shrink-0" aria-hidden="true">
-      <path
-        fill="#4285F4"
-        d="M23.5 12.27c0-.85-.08-1.68-.22-2.48H12v4.69h6.46c-.28 1.5-1.12 2.77-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.83z"
-      />
-      <path
-        fill="#34A853"
-        d="M12 24c3.24 0 5.95-1.07 7.94-2.9l-3.87-3c-1.07.72-2.44 1.15-4.07 1.15-3.13 0-5.78-2.11-6.73-4.96H1.27v3.1C3.25 21.32 7.31 24 12 24z"
-      />
-      <path
-        fill="#FBBC05"
-        d="M5.27 14.29A7.2 7.2 0 0 1 4.9 12c0-.8.14-1.57.37-2.29v-3.1H1.27A11.98 11.98 0 0 0 0 12c0 1.94.46 3.77 1.27 5.39l4-3.1z"
-      />
-      <path
-        fill="#EA4335"
-        d="M12 4.75c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0 7.31 0 3.25 2.68 1.27 6.61l4 3.1c.95-2.85 3.6-4.96 6.73-4.96z"
-      />
-    </svg>
-  );
-}
-
 function PasswordToggle({ show, onToggle }: { show: boolean; onToggle: () => void }) {
   return (
     <button
@@ -141,31 +118,22 @@ function PasswordToggle({ show, onToggle }: { show: boolean; onToggle: () => voi
 }
 
 export function AuthPage({
-  needsSetup,
-  platformName,
   onAuthenticated,
 }: {
-  needsSetup: boolean;
-  platformName: string;
-  trialDays?: number;
-  plans?: Array<{ id: string; code: string; name: string; description: string; monthly_price: number; features: string[] }>;
+  platformName?: string;
   onAuthenticated: (session: AuthSession) => void;
 }) {
   const { toast } = useToast();
-  const [mode, setMode] = useState<'setup' | 'login' | 'forgot' | 'reset'>(needsSetup ? 'setup' : 'login');
+  const [mode, setMode] = useState<'login' | 'forgot' | 'reset'>('login');
+  const [loginPortal, setLoginPortal] = useState<'standard' | 'super_admin'>('standard');
   const [showPassword, setShowPassword] = useState(false);
+  const [showResetPassword, setShowResetPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
 
-  // Setup state
-  const [setupName, setSetupName] = useState('');
-  const [setupEmail, setSetupEmail] = useState('');
-  const [setupPassword, setSetupPassword] = useState('');
-  const [setupPlatform, setSetupPlatform] = useState(platformName || 'WaterPro');
-
-  // Login state
-  const [email, setEmail] = useState('');
+  // Login state (accepts registered Email Address or Mobile Number)
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
 
@@ -175,30 +143,6 @@ export function AuthPage({
 
   const brandLabel = 'WaterPro';
 
-  async function handleSetup(e: React.FormEvent) {
-    e.preventDefault();
-    setError('');
-    setLoading(true);
-    try {
-      const data = await apiFetch<AuthSession>('/api/auth/setup', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: setupName,
-          email: setupEmail,
-          password: setupPassword,
-          platformName: setupPlatform,
-        }),
-      });
-      setAccessToken(data.accessToken);
-      toast('Super Admin account created successfully.', 'success');
-      onAuthenticated(data);
-    } catch (err: any) {
-      setError(err.message || 'Setup failed');
-    } finally {
-      setLoading(false);
-    }
-  }
-
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setError('');
@@ -206,7 +150,7 @@ export function AuthPage({
     try {
       const data = await apiFetch<AuthSession>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ email, password, rememberMe }),
+        body: JSON.stringify({ identifier: identifier.trim(), password, rememberMe, portal: loginPortal }),
       });
       setAccessToken(data.accessToken);
       toast(`Welcome back, ${data.user.name}.`, 'success');
@@ -226,7 +170,7 @@ export function AuthPage({
     try {
       const data = await apiFetch<{ message: string }>('/api/auth/forgot-password', {
         method: 'POST',
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ identifier: identifier.trim() }),
       });
       setInfoMsg(data.message);
     } catch (err: any) {
@@ -247,16 +191,14 @@ export function AuthPage({
         body: JSON.stringify({ token: resetToken, newPassword }),
       });
       toast(data.message, 'success');
+      setResetToken('');
+      setNewPassword('');
       setMode('login');
     } catch (err: any) {
       setError(err.message || 'Reset failed');
     } finally {
       setLoading(false);
     }
-  }
-
-  function handleGoogleClick() {
-    toast('Google Sign-In is not connected on this server yet. Please sign in with your email and password or contact your administrator.', 'info');
   }
 
   return (
@@ -467,66 +409,21 @@ export function AuthPage({
           <div className="w-full max-w-[332px] 2xl:max-w-[362px]">
             <div className="bg-white rounded-[22px] 2xl:rounded-[24px] border border-white/90 shadow-[0_20px_50px_-16px_rgba(14,55,126,0.22),0_4px_14px_-6px_rgba(15,23,42,0.06)] px-6 py-6 sm:px-7 sm:py-6 2xl:px-8 2xl:py-7 transition-shadow duration-200 hover:shadow-[0_24px_56px_-16px_rgba(0,102,230,0.26),0_6px_18px_-6px_rgba(15,23,42,0.07)]">
               <AnimatePresence mode="wait">
-                {needsSetup && mode === 'setup' && (
-                  <motion.div key="setup" {...cardMotion}>
-                    <div className="flex items-center gap-1.5 text-[#0066E6] mb-1">
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      <span className="text-[11px] font-semibold">First-Time Platform Setup</span>
-                    </div>
-                    <h2 className="text-[22px] 2xl:text-[24px] font-extrabold tracking-tight text-[#0A1D4E]">Create Super Admin</h2>
-                    <p className="text-[11.5px] text-[#354B70] mt-0.5 mb-3.5 leading-snug">
-                      Launch {brandLabel} with your master administrator account and initial subscription plans.
-                    </p>
-
-                    {error && (
-                      <div className="mb-4 px-3.5 py-2.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-xl">
-                        {error}
+                {mode === 'login' && (
+                  <motion.div key={`login-${loginPortal}`} {...cardMotion}>
+                    {loginPortal === 'super_admin' && (
+                      <div className="inline-flex items-center gap-1.5 text-[10.5px] font-semibold text-[#0055C4] mb-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <span>Super Admin Mode</span>
                       </div>
                     )}
-
-                    <form onSubmit={handleSetup} className="space-y-3">
-                      <div>
-                        <label className={modalLabelCls}>Platform Name</label>
-                        <input className={modalInputCls} value={setupPlatform} onChange={(e) => setSetupPlatform(e.target.value)} required />
-                      </div>
-                      <div>
-                        <label className={modalLabelCls}>Your Full Name</label>
-                        <input className={modalInputCls} placeholder="Muhammad Bilal" value={setupName} onChange={(e) => setSetupName(e.target.value)} required />
-                      </div>
-                      <div>
-                        <label className={modalLabelCls}>Admin Email</label>
-                        <input type="email" className={modalInputCls} placeholder="admin@waterpro.com" value={setupEmail} onChange={(e) => setSetupEmail(e.target.value)} required />
-                      </div>
-                      <div>
-                        <label className={modalLabelCls}>Strong Password (min. 8 characters)</label>
-                        <div className="relative">
-                          <input
-                            type={showPassword ? 'text' : 'password'}
-                            className={`${modalInputCls} pr-10`}
-                            value={setupPassword}
-                            onChange={(e) => setSetupPassword(e.target.value)}
-                            minLength={8}
-                            required
-                          />
-                          <PasswordToggle show={showPassword} onToggle={() => setShowPassword((v) => !v)} />
-                        </div>
-                      </div>
-                      <button type="submit" disabled={loading} className={`${authPrimaryBtnCls} mt-2`}>
-                        {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                        {loading ? 'Initializing...' : 'Create Super Admin Account'}
-                        {!loading && <ArrowRight className="w-4 h-4" />}
-                      </button>
-                    </form>
-                  </motion.div>
-                )}
-
-                {mode === 'login' && (
-                  <motion.div key="login" {...cardMotion}>
                     <h2 className="text-[28px] 2xl:text-[31px] font-extrabold tracking-[-0.03em] text-[#0A1D4E] leading-tight">
-                      Sign in
+                      {loginPortal === 'super_admin' ? 'Super Admin' : 'Sign in'}
                     </h2>
                     <p className="text-[12px] 2xl:text-[12.5px] font-medium text-[#2A3E63] mt-0.5 mb-5">
-                      Access your account to manage water services
+                      {loginPortal === 'super_admin'
+                        ? 'Authorized platform administrator access'
+                        : 'Access your account to manage water services'}
                     </p>
 
                     {error && (
@@ -540,18 +437,19 @@ export function AuthPage({
                       </div>
                     )}
 
-                    <form onSubmit={handleLogin} className="space-y-3">
-                      {/* Email Input */}
+                    <form onSubmit={handleLogin} className="space-y-3.5">
+                      {/* Email Address or Mobile Number Input */}
                       <div className="relative group">
                         <User className="w-4 h-4 text-[#1A2D50] group-focus-within:text-[#0066E6] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none transition-colors duration-150" />
                         <input
-                          type="email"
-                          aria-label="Email Address"
-                          autoComplete="email"
+                          type="text"
+                          aria-label="Email Address or Mobile Number"
+                          autoComplete="username"
+                          inputMode="email"
                           className={`${authInputCls} pl-10 pr-3.5`}
-                          placeholder="Email Address"
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder="Email Address or Mobile Number"
+                          value={identifier}
+                          onChange={(e) => setIdentifier(e.target.value)}
                           required
                         />
                       </div>
@@ -593,7 +491,7 @@ export function AuthPage({
                       </div>
 
                       {/* Primary Login Button */}
-                      <button type="submit" disabled={loading} className={`${authPrimaryBtnCls} group mt-0.5`}>
+                      <button type="submit" disabled={loading} className={`${authPrimaryBtnCls} group mt-1`}>
                         {loading && <Loader2 className="w-4 h-4 animate-spin" />}
                         {loading ? 'Signing in...' : 'Login'}
                         {!loading && (
@@ -602,39 +500,20 @@ export function AuthPage({
                       </button>
                     </form>
 
-                    {/* Divider */}
-                    <div className="flex items-center gap-2.5 my-3.5">
-                      <div className="flex-1 h-px bg-[#DCE5F2]" />
-                      <span className="text-[11px] font-medium text-[#5A6E8C]">or</span>
-                      <div className="flex-1 h-px bg-[#DCE5F2]" />
-                    </div>
-
-                    {/* Google Sign-In Button */}
-                    <button
-                      type="button"
-                      onClick={handleGoogleClick}
-                      className="w-full h-10 2xl:h-[42px] inline-flex items-center justify-center gap-2.5 rounded-[10px] bg-white border border-[#2B4066]/65 text-[12.5px] font-semibold text-[#13264B] shadow-[0_2px_8px_-4px_rgba(15,23,42,0.1)] hover:bg-[#F5F9FF] hover:border-[#0066E6] hover:shadow-[0_6px_16px_-8px_rgba(0,102,230,0.28)] hover:-translate-y-[1px] active:translate-y-0 active:scale-[0.985] transition-all duration-150 cursor-pointer"
-                    >
-                      <GoogleIcon />
-                      Sign in with Google
-                    </button>
-
-                    {/* Footer Note — Centralized Provisioning (no public signup) */}
-                    <div className="mt-4 text-center space-y-1.5 text-[11.5px] text-[#1A2D50]">
-                      <div className="text-[11px] text-[#5A6E8C] leading-snug">
-                        Plant &amp; staff accounts are issued exclusively by the Super Admin.
-                      </div>
-                      <div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            toast('Need an account? Ask the Super Admin or your Plant Administrator to create your credentials.', 'info');
-                          }}
-                          className="text-[11px] font-semibold text-[#0066E6] hover:text-[#004BB5] hover:underline transition-colors cursor-pointer"
-                        >
-                          Contact Administrator
-                        </button>
-                      </div>
+                    {/* Subtle Super Admin Login mode link */}
+                    <div className="mt-5 pt-3.5 border-t border-[#E6EEF8] text-center">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setError('');
+                          setInfoMsg('');
+                          setLoginPortal((p) => (p === 'standard' ? 'super_admin' : 'standard'));
+                        }}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#5A6E8C] hover:text-[#0066E6] hover:underline transition-colors cursor-pointer"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        {loginPortal === 'super_admin' ? 'Back to Standard Login' : 'Super Admin Login'}
+                      </button>
                     </div>
                   </motion.div>
                 )}
@@ -643,7 +522,7 @@ export function AuthPage({
                   <motion.div key="forgot" {...cardMotion}>
                     <h2 className="text-[22px] font-extrabold tracking-tight text-[#0A1D4E]">Forgot Password</h2>
                     <p className="text-[12px] text-[#354B70] mt-1 mb-4">
-                      Log a password reset request with your platform or plant administrator.
+                      Enter your registered email address or mobile number to request a reset from your administrator.
                     </p>
                     {error && (
                       <div className="mb-4 px-3.5 py-2.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-xl">
@@ -659,11 +538,12 @@ export function AuthPage({
                       <div className="relative group">
                         <Mail className="w-[18px] h-[18px] text-[#1A2D50] group-focus-within:text-[#0066E6] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none transition-colors" />
                         <input
-                          type="email"
+                          type="text"
+                          autoComplete="username"
                           className={`${authInputCls} pl-11 pr-4`}
-                          placeholder="Registered Email Address"
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder="Registered Email or Mobile Number"
+                          value={identifier}
+                          onChange={(e) => setIdentifier(e.target.value)}
                           required
                         />
                       </div>
@@ -701,7 +581,17 @@ export function AuthPage({
                       </div>
                       <div>
                         <label className={modalLabelCls}>New Password (min. 8 characters)</label>
-                        <input type="password" className={modalInputCls} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} minLength={8} required />
+                        <div className="relative">
+                          <input
+                            type={showResetPassword ? 'text' : 'password'}
+                            className={`${modalInputCls} pr-10`}
+                            value={newPassword}
+                            onChange={(e) => setNewPassword(e.target.value)}
+                            minLength={8}
+                            required
+                          />
+                          <PasswordToggle show={showResetPassword} onToggle={() => setShowResetPassword((v) => !v)} />
+                        </div>
                       </div>
                       <button type="submit" disabled={loading} className={authPrimaryBtnCls}>
                         {loading && <Loader2 className="w-4 h-4 animate-spin" />}

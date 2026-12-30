@@ -12,6 +12,7 @@ const testDbPath = path.join(tmpDir, 'test.db');
 process.env.SQLITE_DB_PATH = testDbPath;
 process.env.SKIP_DB_BACKUP = '1';
 process.env.JWT_SECRET = 'test-secret-key-for-waterpro-automated-tests-only-123456';
+process.env.SUPER_ADMIN_SETUP_TOKEN = 'test-setup-token-waterpro-2026';
 
 const { db, initSchema } = await import('../server/db.ts');
 const {
@@ -47,12 +48,13 @@ test.after(async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function api(method: string, urlPath: string, body?: unknown, token?: string) {
+async function api(method: string, urlPath: string, body?: unknown, token?: string, extraHeaders?: Record<string, string>) {
   const res = await fetch(`${baseUrl}${urlPath}`, {
     method,
     headers: {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(extraHeaders || {}),
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
@@ -127,16 +129,22 @@ test('rider bottle reconciliation arithmetic matches business rules', () => {
 test('end-to-end v2 workflows: centralized auth, employee-rider sync, CUS/LOC codes, schedules, sales reversals, non-double-counted finance & Net Loss', async () => {
   const today = todayISO();
 
-  // 1. Public plant registration MUST be disabled (403)
-  const pubReg = await api('POST', '/api/auth/register-plant', { name: 'Hacker Plant' });
-  assert.equal(pubReg.status, 403);
+  // 1. All public registration & unprotected setup endpoints MUST be disabled (403)
+  assert.equal((await api('POST', '/api/auth/register-plant', { name: 'Hacker Plant' })).status, 403);
+  assert.equal((await api('POST', '/api/auth/register', { email: 'a@b.com', password: 'Password123' })).status, 403);
+  assert.equal((await api('POST', '/api/auth/signup', { email: 'a@b.com', password: 'Password123' })).status, 403);
+  assert.equal((await api('POST', '/api/auth/setup', {
+    name: 'Unauth Admin',
+    email: 'unauth@waterpro.test',
+    password: 'SuperPassword#2026',
+  })).status, 403);
 
-  // 2. Setup Super Admin
+  // 2. Setup Super Admin (only with valid setup token header)
   const saSetup = await api('POST', '/api/auth/setup', {
     name: 'Platform Owner',
     email: 'super@waterpro.test',
     password: 'SuperPassword#2026',
-  });
+  }, undefined, { 'x-setup-token': 'test-setup-token-waterpro-2026' });
   assert.equal(saSetup.status, 201);
   const saToken = saSetup.data.accessToken as string;
   assert.ok(saToken);
@@ -396,3 +404,218 @@ test('end-to-end v2 workflows: centralized auth, employee-rider sync, CUS/LOC co
   assert.equal(dash.data.finance.netProfit, -1400);
   assert.equal(acc.data.pnl.isLoss, true);
 });
+
+test('login, recovery, phone normalization, RBAC, backend mustChangePassword gate, and cross-tenant isolation', async () => {
+  const { normalizePhone } = await import('../server/utils.ts');
+  const { createPasswordResetToken } = await import('../server/routes/auth.ts');
+
+  // Phone normalization covers common PK formats consistently
+  assert.equal(normalizePhone('0300-1234567'), '03001234567');
+  assert.equal(normalizePhone('+92 300 1234567'), '03001234567');
+  assert.equal(normalizePhone('00923001234567'), '03001234567');
+  assert.equal(normalizePhone('923001234567'), '03001234567');
+
+  // 1. Setup lock permanently rejects second setup call even with valid setup token
+  const secondSetup = await api('POST', '/api/auth/setup', {
+    name: 'Fake Owner',
+    email: 'fake@waterpro.test',
+    password: 'FakePassword#2026',
+  }, undefined, { 'x-setup-token': 'test-setup-token-waterpro-2026' });
+  assert.equal(secondSetup.status, 409);
+
+  // 2. Super Admin login via standard AND super_admin portal succeeds
+  const saLogin = await api('POST', '/api/auth/login', {
+    identifier: 'super@waterpro.test',
+    password: 'SuperPassword#2026',
+    portal: 'super_admin',
+  });
+  assert.equal(saLogin.status, 200);
+  assert.equal(saLogin.data.user.role, 'super_admin');
+  const saToken = saLogin.data.accessToken as string;
+
+  // Fetch plans
+  const plansRes = await api('GET', '/api/super-admin/plans', undefined, saToken);
+  const planId = plansRes.data[0].id as string;
+
+  // 3. Create Plant B with formatted mobile number
+  const createB = await api('POST', '/api/super-admin/plants', {
+    name: 'Crystal Springs Plant B',
+    owner_name: 'Sadia Khan',
+    admin_email: 'sadia@crystal.test',
+    phone: '+92 333 5556677',
+    city: 'Islamabad',
+    address: 'Sector F-10',
+    plan_id: planId,
+    billing_cycle: 'monthly',
+    account_status: 'active',
+  }, saToken);
+  assert.equal(createB.status, 201);
+  const plantBId = createB.data.id as string;
+  const tempPwB = createB.data.tempPassword as string;
+
+  // Duplicate phone (different formatting!) MUST be rejected with 409
+  const dupPhone = await api('POST', '/api/super-admin/plants', {
+    name: 'Duplicate Phone Plant',
+    owner_name: 'Other Person',
+    admin_email: 'other@crystal.test',
+    phone: '0333-5556677',
+    city: 'Rawalpindi',
+    plan_id: planId,
+    billing_cycle: 'monthly',
+  }, saToken);
+  assert.equal(dupPhone.status, 409);
+
+  // 4. Plant B Admin logs in with MOBILE NUMBER (different formatting!) + temp password
+  const phoneLoginTemp = await api('POST', '/api/auth/login', {
+    identifier: '0333-5556677',
+    password: tempPwB,
+  });
+  assert.equal(phoneLoginTemp.status, 200);
+  assert.equal(phoneLoginTemp.data.user.email, 'sadia@crystal.test');
+  assert.equal(phoneLoginTemp.data.user.mustChangePassword, true);
+  const tempTokenB = phoneLoginTemp.data.accessToken as string;
+
+  // Server-side MUST block plant API access while mustChangePassword === true
+  const blockedDash = await api('GET', '/api/plant/dashboard', undefined, tempTokenB);
+  assert.equal(blockedDash.status, 403);
+  assert.equal(blockedDash.data.code, 'PASSWORD_CHANGE_REQUIRED');
+
+  // Reusing same password MUST be rejected with 400
+  const samePw = await api('POST', '/api/auth/change-password', {
+    currentPassword: tempPwB,
+    newPassword: tempPwB,
+  }, tempTokenB);
+  assert.equal(samePw.status, 400);
+
+  // Change password to new strong password
+  const changedB = await api('POST', '/api/auth/change-password', {
+    currentPassword: tempPwB,
+    newPassword: 'SadiaStrongPassword#2026',
+  }, tempTokenB);
+  assert.equal(changedB.status, 200);
+  assert.equal(changedB.data.user.mustChangePassword, false);
+
+  // 5. Plant B Admin can now log in via BOTH email AND mobile number → SAME account ID
+  const loginByEmail = await api('POST', '/api/auth/login', {
+    identifier: 'SADIA@CRYSTAL.TEST',
+    password: 'SadiaStrongPassword#2026',
+  });
+  const loginByPhone = await api('POST', '/api/auth/login', {
+    identifier: '00923335556677',
+    password: 'SadiaStrongPassword#2026',
+  });
+  assert.equal(loginByEmail.status, 200);
+  assert.equal(loginByPhone.status, 200);
+  assert.equal(loginByEmail.data.user.id, loginByPhone.data.user.id);
+  const tokenB = loginByEmail.data.accessToken as string;
+
+  // 6. Wrong password / non-existent account rejected with generic 401
+  const badPw = await api('POST', '/api/auth/login', {
+    identifier: '03335556677',
+    password: 'WrongPassword123',
+  });
+  assert.equal(badPw.status, 401);
+
+  const nonExistent = await api('POST', '/api/auth/login', {
+    identifier: 'nobody@crystal.test',
+    password: 'AnyPassword123',
+  });
+  assert.equal(nonExistent.status, 401);
+  assert.equal(badPw.data.error, nonExistent.data.error);
+
+  // 7. Plant Admin CANNOT use Super Admin Login portal mode or access /api/super-admin/*
+  const saPortalDenied = await api('POST', '/api/auth/login', {
+    identifier: 'sadia@crystal.test',
+    password: 'SadiaStrongPassword#2026',
+    portal: 'super_admin',
+  });
+  assert.equal(saPortalDenied.status, 403);
+
+  const saRouteDenied = await api('GET', '/api/super-admin/plants', undefined, tokenB);
+  assert.equal(saRouteDenied.status, 403);
+
+  // 8. Cross-tenant isolation: Plant B cannot see or mutate Plant A's customers
+  const plantACust = db.prepare('SELECT id FROM customers LIMIT 1').get() as { id: string };
+  assert.ok(plantACust?.id);
+  const plantBCustList = await api('GET', '/api/plant/customers', undefined, tokenB);
+  assert.equal(plantBCustList.status, 200);
+  assert.equal(plantBCustList.data.length, 0);
+  const crossProfile = await api('GET', `/api/plant/customers/${plantACust.id}/profile`, undefined, tokenB);
+  assert.equal(crossProfile.status, 404);
+
+  // 9. Forgot-password works via mobile number & email without account enumeration
+  const fpExisting = await api('POST', '/api/auth/forgot-password', { identifier: '+92 333 5556677' });
+  const fpUnknown = await api('POST', '/api/auth/forgot-password', { identifier: '03000009999' });
+  assert.equal(fpExisting.status, 200);
+  assert.equal(fpUnknown.status, 200);
+  assert.equal(fpExisting.data.message, fpUnknown.data.message);
+
+  // Reset token invalidates previous unused tokens and works only once
+  const userBId = loginByEmail.data.user.id as string;
+  const tok1 = createPasswordResetToken(userBId, saLogin.data.user.id);
+  const tok2 = createPasswordResetToken(userBId, saLogin.data.user.id);
+  const useOld = await api('POST', '/api/auth/reset-password', { token: tok1.token, newPassword: 'NewPassword#9999' });
+  assert.equal(useOld.status, 400);
+  const useLatest = await api('POST', '/api/auth/reset-password', { token: tok2.token, newPassword: 'NewPassword#9999' });
+  assert.equal(useLatest.status, 200);
+  const reuseLatest = await api('POST', '/api/auth/reset-password', { token: tok2.token, newPassword: 'AnotherPassword#9999' });
+  assert.equal(reuseLatest.status, 400);
+
+  // 10. Cancelled sales excluded from Super Admin plant summary
+  const plantDetail = await api('GET', `/api/super-admin/plants/${plantBId}`, undefined, saToken);
+  assert.equal(plantDetail.status, 200);
+  assert.equal(plantDetail.data.activity.sales_total, 0);
+
+  // 11. Employee accounts (Rider & Staff) created by Plant Admin log in via the SAME single login endpoint
+  const empRider = await api('POST', '/api/plant/employees', {
+    name: 'Bilal Rider',
+    phone: '0345-1231234',
+    designation: 'Rider',
+    salary: 22000,
+    area: 'F-10',
+    status: 'active',
+    create_login: true,
+    login_email: 'bilal.rider@crystal.test',
+  }, tokenB);
+  assert.equal(empRider.status, 201);
+  assert.ok(empRider.data.tempPassword);
+
+  const riderLogin = await api('POST', '/api/auth/login', {
+    identifier: '0345 1231234',
+    password: empRider.data.tempPassword,
+  });
+  assert.equal(riderLogin.status, 200);
+  assert.equal(riderLogin.data.user.role, 'rider');
+  assert.equal(riderLogin.data.user.plantId, plantBId);
+  assert.equal(riderLogin.data.user.mustChangePassword, true);
+
+  const empStaff = await api('POST', '/api/plant/employees', {
+    name: 'Amina Cashier',
+    phone: '0346-7778889',
+    designation: 'Cashier',
+    salary: 28000,
+    area: 'F-10',
+    status: 'active',
+    create_login: true,
+    login_email: 'amina.cashier@crystal.test',
+  }, tokenB);
+  assert.equal(empStaff.status, 201);
+  assert.ok(empStaff.data.tempPassword);
+
+  const staffLogin = await api('POST', '/api/auth/login', {
+    identifier: 'amina.cashier@crystal.test',
+    password: empStaff.data.tempPassword,
+  });
+  assert.equal(staffLogin.status, 200);
+  assert.equal(staffLogin.data.user.role, 'staff');
+  assert.equal(staffLogin.data.user.plantId, plantBId);
+
+  // Employee cannot use Super Admin portal or access Super Admin APIs
+  const staffSaPortal = await api('POST', '/api/auth/login', {
+    identifier: 'amina.cashier@crystal.test',
+    password: empStaff.data.tempPassword,
+    portal: 'super_admin',
+  });
+  assert.equal(staffSaPortal.status, 403);
+});
+

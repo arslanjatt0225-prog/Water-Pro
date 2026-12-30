@@ -5,11 +5,12 @@ import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import './server/db.ts';
-import { authRouter } from './server/routes/auth.ts';
+import { authRouter, bootstrapSuperAdminFromEnv } from './server/routes/auth.ts';
 import { superAdminRouter } from './server/routes/superAdmin.ts';
 import { plantRouter } from './server/routes/plant.ts';
 
 dotenv.config();
+bootstrapSuperAdminFromEnv();
 
 const app = express();
 app.set('trust proxy', 1);

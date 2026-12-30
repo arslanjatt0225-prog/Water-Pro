@@ -279,6 +279,52 @@ export function generateTempPassword(length = 12): string {
   return chars.join('');
 }
 
+export function normalizeEmail(raw?: string | null): string {
+  return String(raw || '').trim().toLowerCase();
+}
+
+export function normalizePhone(raw?: string | null): string {
+  const cleaned = String(raw || '').trim().replace(/[\s\-().\/]+/g, '');
+  if (!cleaned) return '';
+  const hasPlus = cleaned.startsWith('+');
+  let digits = cleaned.replace(/\D/g, '');
+  if (!digits) return '';
+  // Normalize common international prefixes for Pakistan (+92 / 0092 / 92xxxxxxxxxx -> 0xxxxxxxxxx)
+  if (digits.startsWith('0092') && digits.length === 14) {
+    digits = `0${digits.slice(4)}`;
+  } else if (digits.startsWith('92') && digits.length === 12) {
+    digits = `0${digits.slice(2)}`;
+  } else if (hasPlus && digits.startsWith('0')) {
+    digits = digits.slice(1);
+  }
+  return digits;
+}
+
+export function isLikelyEmail(raw?: string | null): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(raw || '').trim());
+}
+
+export function findUserByPhone(rawPhone: string, excludeUserId?: string): {
+  id: string;
+  plant_id: string | null;
+  name: string;
+  email: string;
+  phone: string;
+  role: string;
+  is_active: number;
+} | undefined {
+  const target = normalizePhone(rawPhone);
+  if (target.length < 7) return undefined;
+  const rows = db.prepare(`
+    SELECT id, plant_id, name, email, phone, role, is_active
+    FROM users WHERE phone IS NOT NULL AND TRIM(phone) != ''
+  `).all() as Array<{
+    id: string; plant_id: string | null; name: string; email: string;
+    phone: string; role: string; is_active: number;
+  }>;
+  return rows.find((r) => (!excludeUserId || r.id !== excludeUserId) && normalizePhone(r.phone) === target);
+}
+
 export function isSafeHttpUrl(raw?: string | null): boolean {
   const val = String(raw || '').trim();
   if (!val) return true;

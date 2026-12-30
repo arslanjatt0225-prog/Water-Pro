@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { db, newId, withTransaction } from '../db.ts';
 import { authenticate, DEFAULT_ROLE_PERMISSIONS, hashPassword, requireSuperAdmin } from '../auth.ts';
-import { addDaysISO, calculateSubscription, createNotification, generateTempPassword, getIntegrationStatus, logAudit, resolveDateRange, todayISO } from '../utils.ts';
+import { addDaysISO, calculateSubscription, createNotification, findUserByPhone, generateTempPassword, getIntegrationStatus, logAudit, normalizeEmail, normalizePhone, resolveDateRange, todayISO } from '../utils.ts';
 import { createPasswordResetToken } from './auth.ts';
 
 export const superAdminRouter = Router();
@@ -255,7 +255,7 @@ superAdminRouter.get('/plants', (req, res) => {
            pl.name as plan_name, pl.code as plan_code,
            (SELECT COUNT(*) FROM customers c WHERE c.plant_id = p.id) as customer_count,
            (SELECT COUNT(*) FROM riders r WHERE r.plant_id = p.id) as rider_count,
-           (SELECT COALESCE(SUM(total_amount), 0) FROM sales sl WHERE sl.plant_id = p.id) as total_sales
+           (SELECT COALESCE(SUM(total_amount), 0) FROM sales sl WHERE sl.plant_id = p.id AND sl.status != 'cancelled') as total_sales
     FROM plants p
     LEFT JOIN subscriptions s ON s.plant_id = p.id
     LEFT JOIN plans pl ON pl.id = s.plan_id
@@ -307,9 +307,18 @@ superAdminRouter.post('/plants', (req, res) => {
     return;
   }
   const d = parsed.data;
-  const email = d.admin_email.toLowerCase();
-  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+  const email = normalizeEmail(d.admin_email);
+  const normPhone = normalizePhone(d.phone);
+  if (normPhone.length < 7) {
+    res.status(400).json({ error: 'Please enter a valid mobile number (at least 7 digits).' });
+    return;
+  }
+  if (db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(email)) {
     res.status(409).json({ error: 'An account with this admin email already exists.' });
+    return;
+  }
+  if (findUserByPhone(normPhone)) {
+    res.status(409).json({ error: 'An account with this mobile number already exists.' });
     return;
   }
   const plan = db.prepare('SELECT * FROM plans WHERE id = ?').get(d.plan_id) as {
@@ -324,7 +333,7 @@ superAdminRouter.post('/plants', (req, res) => {
   const generatedTempPassword = d.admin_password ? null : generateTempPassword();
   const initialPasswordPlain = d.admin_password || generatedTempPassword!;
   const initialPasswordHash = hashPassword(initialPasswordPlain);
-  const mustChange = generatedTempPassword ? 1 : 1;
+  const mustChange = 1;
   const settings = db.prepare('SELECT default_grace_days FROM platform_settings WHERE id = 1').get() as { default_grace_days: number } | undefined;
 
   const created = withTransaction(() => {
@@ -336,7 +345,7 @@ superAdminRouter.post('/plants', (req, res) => {
     db.prepare(`
       INSERT INTO plants (id, name, owner_name, admin_email, phone, address, city, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(plantId, d.name, d.owner_name, email, d.phone, d.address, d.city, d.account_status, now, now);
+    `).run(plantId, d.name, d.owner_name, email, normPhone, d.address, d.city, d.account_status, now, now);
 
     db.prepare(`
       INSERT INTO inventory (plant_id, opening_stock, new_bottle_stock, sold_bottles, filled_bottles, empty_plant_bottles, damaged_bottles, missing_bottles, updated_at)
@@ -346,7 +355,7 @@ superAdminRouter.post('/plants', (req, res) => {
     db.prepare(`
       INSERT INTO users (id, plant_id, name, email, phone, password_hash, role, permissions_json, is_active, must_change_password, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, 'plant_admin', ?, 1, ?, ?, ?)
-    `).run(userId, plantId, d.owner_name, email, d.phone, initialPasswordHash, JSON.stringify(DEFAULT_ROLE_PERMISSIONS.plant_admin), mustChange, now, now);
+    `).run(userId, plantId, d.owner_name, email, normPhone, initialPasswordHash, JSON.stringify(DEFAULT_ROLE_PERMISSIONS.plant_admin), mustChange, now, now);
 
     const calc = calculateSubscription({
       monthlyPrice: plan.monthly_price,
@@ -442,8 +451,8 @@ superAdminRouter.get('/plants/:id', (req, res) => {
       (SELECT COUNT(*) FROM customers WHERE plant_id = ?) as customers,
       (SELECT COUNT(*) FROM riders WHERE plant_id = ?) as riders,
       (SELECT COUNT(*) FROM employees WHERE plant_id = ?) as employees,
-      (SELECT COUNT(*) FROM sales WHERE plant_id = ?) as sales_count,
-      (SELECT COALESCE(SUM(total_amount), 0) FROM sales WHERE plant_id = ?) as sales_total,
+      (SELECT COUNT(*) FROM sales WHERE plant_id = ? AND status != 'cancelled') as sales_count,
+      (SELECT COALESCE(SUM(total_amount), 0) FROM sales WHERE plant_id = ? AND status != 'cancelled') as sales_total,
       (SELECT COUNT(*) FROM deliveries WHERE plant_id = ?) as deliveries_count
   `).get(req.params.id, req.params.id, req.params.id, req.params.id, req.params.id, req.params.id);
 
@@ -463,14 +472,31 @@ superAdminRouter.put('/plants/:id', (req, res) => {
     return;
   }
   const d = parsed.data;
-  const info = db.prepare(`
-    UPDATE plants SET name = ?, owner_name = ?, phone = ?, address = ?, city = ?, updated_at = ? WHERE id = ?
-  `).run(d.name, d.owner_name, d.phone, d.address, d.city, new Date().toISOString(), req.params.id);
-  if (info.changes === 0) {
+  const normPhone = normalizePhone(d.phone);
+  if (normPhone.length < 7) {
+    res.status(400).json({ error: 'Please enter a valid mobile number (at least 7 digits).' });
+    return;
+  }
+  const existingPlant = db.prepare('SELECT id FROM plants WHERE id = ?').get(req.params.id);
+  if (!existingPlant) {
     res.status(404).json({ error: 'Plant not found' });
     return;
   }
-  logAudit({ plantId: req.params.id, actor: req.user!, action: 'plant.updated', entityType: 'plant', entityId: req.params.id, details: d, ip: req.ip });
+  const adminUser = db.prepare(`SELECT id FROM users WHERE plant_id = ? AND role = 'plant_admin' LIMIT 1`).get(req.params.id) as { id: string } | undefined;
+  if (adminUser && findUserByPhone(normPhone, adminUser.id)) {
+    res.status(409).json({ error: 'This mobile number is already linked to another login account.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  withTransaction(() => {
+    db.prepare(`
+      UPDATE plants SET name = ?, owner_name = ?, phone = ?, address = ?, city = ?, updated_at = ? WHERE id = ?
+    `).run(d.name, d.owner_name, normPhone, d.address, d.city, now, req.params.id);
+    if (adminUser) {
+      db.prepare(`UPDATE users SET name = ?, phone = ?, updated_at = ? WHERE id = ?`).run(d.owner_name, normPhone, now, adminUser.id);
+    }
+  });
+  logAudit({ plantId: req.params.id, actor: req.user!, action: 'plant.updated', entityType: 'plant', entityId: req.params.id, details: { ...d, phone: normPhone }, ip: req.ip });
   res.json(db.prepare('SELECT * FROM plants WHERE id = ?').get(req.params.id));
 });
 
@@ -546,7 +572,7 @@ superAdminRouter.patch('/plants/:id/admin-email', (req, res) => {
     res.status(400).json({ error: 'Enter a valid email address.' });
     return;
   }
-  const newEmail = parsed.data.email.toLowerCase();
+  const newEmail = normalizeEmail(parsed.data.email);
   const plant = db.prepare('SELECT id, admin_email FROM plants WHERE id = ?').get(req.params.id) as { id: string; admin_email: string } | undefined;
   if (!plant) {
     res.status(404).json({ error: 'Plant not found' });
@@ -557,7 +583,7 @@ superAdminRouter.patch('/plants/:id/admin-email', (req, res) => {
     res.status(404).json({ error: 'Plant Admin user not found' });
     return;
   }
-  const dup = db.prepare(`SELECT id FROM users WHERE email = ? AND id != ?`).get(newEmail, adminUser.id);
+  const dup = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ? AND id != ?`).get(newEmail, adminUser.id);
   if (dup) {
     res.status(409).json({ error: 'This email address is already in use by another account.' });
     return;

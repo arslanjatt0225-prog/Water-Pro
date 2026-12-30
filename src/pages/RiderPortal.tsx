@@ -803,9 +803,9 @@ export function RiderPortal({
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-[#5A759E]">Plant Email</div>
-                {session.plant?.email ? (
-                  <a href={`mailto:${session.plant.email}`} className="text-sm font-bold text-[#0066E6] hover:underline break-all">
-                    {session.plant.email}
+                {(session.plant?.admin_email || session.plant?.email) ? (
+                  <a href={`mailto:${session.plant.admin_email || session.plant.email}`} className="text-sm font-bold text-[#0066E6] hover:underline break-all">
+                    {session.plant.admin_email || session.plant.email}
                   </a>
                 ) : (
                   <div className="text-sm font-bold text-[#0A204C]">Contact office</div>

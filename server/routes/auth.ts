@@ -16,7 +16,15 @@ import {
   verifyCookieCsrf,
   verifyPassword,
 } from '../auth.ts';
-import { calculateSubscription, createNotification, logAudit, todayISO } from '../utils.ts';
+import {
+  createNotification,
+  findUserByPhone,
+  isLikelyEmail,
+  logAudit,
+  normalizeEmail,
+  normalizePhone,
+  todayISO,
+} from '../utils.ts';
 
 export const authRouter = Router();
 
@@ -27,21 +35,14 @@ const setupSchema = z.object({
   platformName: z.string().trim().min(2).max(80).optional(),
 });
 
-const registerPlantSchema = z.object({
-  plantName: z.string().trim().min(2).max(120),
-  ownerName: z.string().trim().min(2).max(100),
-  email: z.string().trim().email().max(160),
-  phone: z.string().trim().min(6).max(30),
-  city: z.string().trim().min(2).max(80),
-  address: z.string().trim().max(240).optional().default(''),
-  password: z.string().min(8).max(128),
-  planCode: z.enum(['BASIC', 'PROFESSIONAL', 'ENTERPRISE']).optional().default('PROFESSIONAL'),
-});
-
 const loginSchema = z.object({
-  email: z.string().trim().email(),
-  password: z.string().min(1),
+  identifier: z.string().trim().min(1).max(160).optional(),
+  email: z.string().trim().min(1).max(160).optional(),
+  password: z.string().min(1).max(128),
   rememberMe: z.boolean().optional().default(false),
+  portal: z.enum(['standard', 'super_admin']).optional().default('standard'),
+}).refine((data) => Boolean((data.identifier || data.email || '').trim()), {
+  message: 'Please enter your email address or mobile number.',
 });
 
 function getUserPayloadWithPlant(userId: string) {
@@ -72,38 +73,42 @@ function getUserPayloadWithPlant(userId: string) {
 }
 
 authRouter.get('/status', (_req, res) => {
-  const count = db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'super_admin'`).get() as { c: number };
-  const settings = db.prepare(`SELECT platform_name, currency, default_trial_days FROM platform_settings WHERE id = 1`).get() as {
-    platform_name: string; currency: string; default_trial_days: number;
+  const settings = db.prepare(`SELECT platform_name, currency FROM platform_settings WHERE id = 1`).get() as {
+    platform_name: string; currency: string;
   } | undefined;
-  const plans = db.prepare(`
-    SELECT id, code, name, description, monthly_price, yearly_price, yearly_discount_pct, trial_days, features_json
-    FROM plans WHERE is_active = 1 ORDER BY monthly_price ASC
-  `).all() as Array<Record<string, unknown>>;
 
   res.json({
-    needsSetup: count.c === 0,
-    platformName: settings?.platform_name || 'AquaFlow SaaS',
+    platformName: settings?.platform_name || 'WaterPro',
     currency: settings?.currency || 'PKR',
-    trialDays: settings?.default_trial_days || 7,
-    plans: plans.map((p) => ({
-      ...p,
-      features: (() => {
-        try { return JSON.parse(String(p.features_json || '[]')); } catch { return []; }
-      })(),
-    })),
   });
 });
 
-// One-time Super Admin initial claim (permanently locks once a super_admin exists)
+// Protected one-time Super Admin bootstrap (disabled publicly unless SUPER_ADMIN_SETUP_TOKEN is explicitly configured and matched)
 authRouter.post('/setup', (req, res) => {
+  const expectedToken = String(process.env.SUPER_ADMIN_SETUP_TOKEN || '').trim();
+  const providedToken = String(req.headers['x-setup-token'] || '').trim();
+  if (!expectedToken || !providedToken) {
+    res.status(403).json({
+      error: 'Public administrator registration is disabled.',
+    });
+    return;
+  }
+  const expBuf = Buffer.from(expectedToken);
+  const provBuf = Buffer.from(providedToken);
+  if (expBuf.length !== provBuf.length || !crypto.timingSafeEqual(expBuf, provBuf)) {
+    res.status(403).json({
+      error: 'Public administrator registration is disabled.',
+    });
+    return;
+  }
+
   const parsed = setupSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid setup input' });
     return;
   }
   const { name, email, password, platformName } = parsed.data;
-  const normalizedEmail = email.toLowerCase();
+  const normalizedEmail = normalizeEmail(email);
 
   try {
     const result = withTransaction(() => {
@@ -149,34 +154,85 @@ authRouter.post('/setup', (req, res) => {
   }
 });
 
-// Public plant self-registration is disabled: only Super Admin can create and authorize Water Filtration Plants.
-authRouter.post('/register-plant', (_req, res) => {
+// All public registration endpoints are permanently disabled:
+// - Only Super Admin creates plants & Plant Admin accounts.
+// - Only Plant Admin creates employee accounts via Employee Management.
+function rejectPublicRegistration(_req: import('express').Request, res: import('express').Response) {
   res.status(403).json({
-    error: 'Public plant registration is disabled. Please contact the Super Admin to create and authorize your plant account.',
+    error: 'Public registration is disabled. Please sign in with an authorized account.',
   });
-});
+}
+authRouter.post('/register-plant', rejectPublicRegistration);
+authRouter.post('/register', rejectPublicRegistration);
+authRouter.post('/signup', rejectPublicRegistration);
 
 authRouter.post('/login', (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Please enter a valid email and password.' });
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Please enter a valid email address or mobile number and password.' });
     return;
   }
-  const email = parsed.data.email.toLowerCase();
-  const row = db.prepare(`
-    SELECT id, plant_id, name, email, password_hash, role, is_active
-    FROM users WHERE email = ?
-  `).get(email) as {
-    id: string; plant_id: string | null; name: string; email: string;
+  const rawIdentifier = String(parsed.data.identifier || parsed.data.email || '').trim();
+  const isEmailInput = rawIdentifier.includes('@');
+  if (isEmailInput && !isLikelyEmail(rawIdentifier)) {
+    res.status(400).json({ error: 'Please enter a valid email address or mobile number.' });
+    return;
+  }
+  const normalizedPhone = !isEmailInput ? normalizePhone(rawIdentifier) : '';
+  if (!isEmailInput && normalizedPhone.length < 7) {
+    res.status(400).json({ error: 'Please enter a valid email address or mobile number.' });
+    return;
+  }
+
+  let row: {
+    id: string; plant_id: string | null; name: string; email: string; phone: string;
     password_hash: string; role: string; is_active: number;
   } | undefined;
 
+  if (isEmailInput) {
+    const email = normalizeEmail(rawIdentifier);
+    row = db.prepare(`
+      SELECT id, plant_id, name, email, phone, password_hash, role, is_active
+      FROM users WHERE LOWER(email) = ?
+    `).get(email) as typeof row;
+  } else {
+    const matched = findUserByPhone(normalizedPhone);
+    if (matched) {
+      row = db.prepare(`
+        SELECT id, plant_id, name, email, phone, password_hash, role, is_active
+        FROM users WHERE id = ?
+      `).get(matched.id) as typeof row;
+    }
+  }
+
   if (!row || !verifyPassword(parsed.data.password, row.password_hash)) {
-    res.status(401).json({ error: 'Invalid email or password.' });
+    logAudit({
+      plantId: row?.plant_id || null,
+      actor: null,
+      action: 'auth.login_failed',
+      entityType: 'user',
+      entityId: row?.id || undefined,
+      details: { identifierType: isEmailInput ? 'email' : 'phone', portal: parsed.data.portal },
+      ip: req.ip,
+    });
+    res.status(401).json({ error: 'Invalid email/mobile number or password.' });
     return;
   }
   if (row.is_active !== 1) {
     res.status(403).json({ error: 'Your account has been deactivated. Contact your administrator.' });
+    return;
+  }
+  if (parsed.data.portal === 'super_admin' && row.role !== 'super_admin') {
+    logAudit({
+      plantId: row.plant_id,
+      actor: null,
+      action: 'auth.super_admin_portal_denied',
+      entityType: 'user',
+      entityId: row.id,
+      details: { role: row.role },
+      ip: req.ip,
+    });
+    res.status(403).json({ error: 'This login mode is restricted to Super Admin accounts. Please use standard login.' });
     return;
   }
 
@@ -281,9 +337,18 @@ authRouter.patch('/profile', authenticate, (req, res) => {
     res.status(400).json({ error: 'Invalid profile details' });
     return;
   }
+  const normPhone = parsed.data.phone ? normalizePhone(parsed.data.phone) : '';
+  if (parsed.data.phone && normPhone.length < 7) {
+    res.status(400).json({ error: 'Please enter a valid mobile number.' });
+    return;
+  }
+  if (normPhone && findUserByPhone(normPhone, req.user!.id)) {
+    res.status(409).json({ error: 'This mobile number is already linked to another account.' });
+    return;
+  }
   db.prepare('UPDATE users SET name = ?, phone = ?, updated_at = ? WHERE id = ?').run(
     parsed.data.name,
-    parsed.data.phone,
+    normPhone,
     new Date().toISOString(),
     req.user!.id
   );
@@ -297,6 +362,10 @@ authRouter.post('/change-password', authenticate, (req, res) => {
   }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'New password must be at least 8 characters' });
+    return;
+  }
+  if (parsed.data.newPassword === parsed.data.currentPassword) {
+    res.status(400).json({ error: 'New password must be different from your current password.' });
     return;
   }
   const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user!.id) as { password_hash: string } | undefined;
@@ -318,34 +387,79 @@ authRouter.post('/change-password', authenticate, (req, res) => {
   res.json({ ok: true, ...getUserPayloadWithPlant(req.user!.id) });
 });
 
-// Password reset request (creates real hashed one-time reset token; requires administrator delivery when email SMTP is not configured)
+// Password reset request (accepts email OR mobile number; creates hashed expiring token and invalidates prior unused tokens)
 authRouter.post('/forgot-password', (req, res) => {
-  const parsed = z.object({ email: z.string().trim().email() }).safeParse(req.body);
+  const parsed = z.object({
+    identifier: z.string().trim().min(1).max(160).optional(),
+    email: z.string().trim().min(1).max(160).optional(),
+  }).refine((d) => Boolean((d.identifier || d.email || '').trim()), {
+    message: 'Enter a valid email address or mobile number.',
+  }).safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Enter a valid email address.' });
+    res.status(400).json({ error: 'Enter a valid email address or mobile number.' });
     return;
   }
-  const user = db.prepare('SELECT id, plant_id, name FROM users WHERE email = ? AND is_active = 1').get(parsed.data.email.toLowerCase()) as {
-    id: string; plant_id: string | null; name: string;
-  } | undefined;
-  // Never reveal whether an email exists
+  const raw = String(parsed.data.identifier || parsed.data.email || '').trim();
+  const isEmailInput = raw.includes('@');
+  if (isEmailInput && !isLikelyEmail(raw)) {
+    res.status(400).json({ error: 'Enter a valid email address or mobile number.' });
+    return;
+  }
+  const normPhone = !isEmailInput ? normalizePhone(raw) : '';
+  if (!isEmailInput && normPhone.length < 7) {
+    res.status(400).json({ error: 'Enter a valid email address or mobile number.' });
+    return;
+  }
+
+  let user: { id: string; plant_id: string | null; name: string; email: string; role: string } | undefined;
+  if (isEmailInput) {
+    user = db.prepare('SELECT id, plant_id, name, email, role FROM users WHERE LOWER(email) = ? AND is_active = 1').get(normalizeEmail(raw)) as typeof user;
+  } else {
+    const matched = findUserByPhone(normPhone);
+    if (matched && matched.is_active === 1) {
+      user = db.prepare('SELECT id, plant_id, name, email, role FROM users WHERE id = ?').get(matched.id) as typeof user;
+    }
+  }
+
+  // Never reveal whether an email or mobile number exists
   if (user) {
+    const now = new Date().toISOString();
     const rawReset = crypto.randomBytes(24).toString('hex');
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    db.prepare(`
-      INSERT INTO password_resets (id, user_id, token_hash, expires_at, created_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(newId('rst'), user.id, hashToken(rawReset), expiresAt, new Date().toISOString());
+    withTransaction(() => {
+      db.prepare('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL').run(now, user!.id);
+      db.prepare(`
+        INSERT INTO password_resets (id, user_id, token_hash, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(newId('rst'), user!.id, hashToken(rawReset), expiresAt, now);
+    });
+    logAudit({
+      plantId: user.plant_id,
+      actor: null,
+      action: 'auth.password_reset_requested',
+      entityType: 'user',
+      entityId: user.id,
+      details: { via: isEmailInput ? 'email' : 'phone' },
+      ip: req.ip,
+    });
     createNotification({
       plantId: null,
       title: 'Password Reset Requested',
-      message: `A password reset was requested for ${user.name} (${parsed.data.email.toLowerCase()}). Use Plant Admin Accounts to generate a reset link.`,
+      message: `A password reset was requested for ${user.name} (${user.email}). Issue a reset link or temporary password from Plant Admin Accounts.`,
       type: 'warning',
     });
+    if (user.plant_id && user.role !== 'plant_admin') {
+      createNotification({
+        plantId: user.plant_id,
+        title: 'Staff Password Reset Requested',
+        message: `${user.name} (${user.email}) requested a password reset. Open Employees to issue a temporary password.`,
+        type: 'warning',
+      });
+    }
   }
   res.json({
     ok: true,
-    message: 'If that email belongs to an active account, a reset request has been logged for your administrator (email SMTP is not configured in this environment).',
+    message: 'If that email address or mobile number belongs to an active account, a reset request has been logged for your administrator (email SMTP is not configured in this environment).',
   });
 });
 
@@ -367,10 +481,19 @@ authRouter.post('/reset-password', (req, res) => {
     return;
   }
   const now = new Date().toISOString();
+  const targetUser = db.prepare('SELECT plant_id FROM users WHERE id = ?').get(row.user_id) as { plant_id: string | null } | undefined;
   withTransaction(() => {
     db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?').run(hashPassword(parsed.data.newPassword), now, row.user_id);
-    db.prepare('UPDATE password_resets SET used_at = ? WHERE id = ?').run(now, row.id);
+    db.prepare('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL').run(now, row.user_id);
     db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ?').run(now, row.user_id);
+  });
+  logAudit({
+    plantId: targetUser?.plant_id || null,
+    actor: null,
+    action: 'auth.password_reset_completed',
+    entityType: 'user',
+    entityId: row.user_id,
+    ip: req.ip,
   });
   res.json({ ok: true, message: 'Password updated successfully. You can now sign in.' });
 });
@@ -378,12 +501,31 @@ authRouter.post('/reset-password', (req, res) => {
 // Helper used by Super Admin and Plant Admin to generate secure password setup/reset links (never exposing plaintext passwords)
 export function createPasswordResetToken(userId: string, actorId: string): { token: string; expiresAt: string } {
   const raw = crypto.randomBytes(20).toString('hex');
+  const now = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-  db.prepare(`
-    INSERT INTO password_resets (id, user_id, token_hash, expires_at, created_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(newId('rst'), userId, hashToken(raw), expiresAt, actorId, new Date().toISOString());
+  withTransaction(() => {
+    db.prepare('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL').run(now, userId);
+    db.prepare(`
+      INSERT INTO password_resets (id, user_id, token_hash, expires_at, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(newId('rst'), userId, hashToken(raw), expiresAt, actorId, now);
+  });
   return { token: raw, expiresAt };
+}
+
+export function bootstrapSuperAdminFromEnv(): void {
+  const email = normalizeEmail(process.env.SUPER_ADMIN_EMAIL);
+  const password = String(process.env.SUPER_ADMIN_PASSWORD || '');
+  const name = String(process.env.SUPER_ADMIN_NAME || 'Super Admin').trim();
+  const phone = normalizePhone(process.env.SUPER_ADMIN_PHONE || '');
+  if (!email || !isLikelyEmail(email) || password.length < 8) return;
+  const existing = db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'super_admin'`).get() as { c: number };
+  if (existing.c > 0) return;
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO users (id, plant_id, name, email, phone, password_hash, role, permissions_json, is_active, must_change_password, created_at, updated_at)
+    VALUES (?, NULL, ?, ?, ?, ?, 'super_admin', ?, 1, 0, ?, ?)
+  `).run(newId('usr'), name, email, phone, hashPassword(password), JSON.stringify(DEFAULT_ROLE_PERMISSIONS.super_admin), now, now);
 }
 
 export function getToday(): string {

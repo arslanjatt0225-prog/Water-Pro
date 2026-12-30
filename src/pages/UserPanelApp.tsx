@@ -583,9 +583,9 @@ function SupportPanel({ plant }: { plant: any }) {
           </div>
           <div className="min-w-0">
             <div className="text-xs font-semibold text-[#5A759E]">Plant Email</div>
-            {plant?.email ? (
-              <a href={`mailto:${plant.email}`} className="text-sm font-bold text-[#0066E6] hover:underline break-all">
-                {plant.email}
+            {(plant?.admin_email || plant?.email) ? (
+              <a href={`mailto:${plant.admin_email || plant.email}`} className="text-sm font-bold text-[#0066E6] hover:underline break-all">
+                {plant.admin_email || plant.email}
               </a>
             ) : (
               <div className="text-sm font-bold text-[#0A204C]">Contact office</div>

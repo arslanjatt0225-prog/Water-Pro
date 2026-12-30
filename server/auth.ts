@@ -272,6 +272,13 @@ export function requireSuperAdmin(req: Request, res: Response, next: NextFunctio
     res.status(403).json({ error: 'Super Admin access required' });
     return;
   }
+  if (req.user.mustChangePassword) {
+    res.status(403).json({
+      error: 'You must change your temporary password before continuing.',
+      code: 'PASSWORD_CHANGE_REQUIRED',
+    });
+    return;
+  }
   next();
 }
 
@@ -282,6 +289,13 @@ export function requirePlantAccess(req: Request, res: Response, next: NextFuncti
   }
   if (req.user.role === 'super_admin') {
     res.status(403).json({ error: 'Use Super Admin endpoints to manage platform resources' });
+    return;
+  }
+  if (req.user.mustChangePassword) {
+    res.status(403).json({
+      error: 'You must change your temporary password before continuing.',
+      code: 'PASSWORD_CHANGE_REQUIRED',
+    });
     return;
   }
   if (!req.user.plantId) {

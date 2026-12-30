@@ -103,7 +103,6 @@ export function SuperAdminApp({
   onSessionUpdate: (data: any) => void;
   onLogout: () => void;
 }) {
-  const { toast } = useToast();
   const [active, setActive] = useState('dashboard');
   const [globalSearch, setGlobalSearch] = useState('');
   const [unreadCount, setUnreadCount] = useState(0);
@@ -408,6 +407,7 @@ function SADashboard({ onNavigate }: { onNavigate: (k: string) => void }) {
 
 // ── Cross-Plant Riders Directory (Read-Only for Super Admin) ─────────────────
 function SARiders({ search }: { search: string }) {
+  const { toast } = useToast();
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -416,6 +416,7 @@ function SARiders({ search }: { search: string }) {
     const q = search ? `?search=${encodeURIComponent(search)}` : '';
     apiFetch<any[]>(`/api/super-admin/riders${q}`)
       .then(setRows)
+      .catch((err: any) => toast(err.message || 'Failed to load riders', 'error'))
       .finally(() => setLoading(false));
   }, [search]);
 
@@ -464,6 +465,7 @@ function SARiders({ search }: { search: string }) {
 
 // ── Cross-Plant Orders Directory (Read-Only for Super Admin) ─────────────────
 function SAOrders({ search }: { search: string }) {
+  const { toast } = useToast();
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -472,6 +474,7 @@ function SAOrders({ search }: { search: string }) {
     const q = search ? `?search=${encodeURIComponent(search)}` : '';
     apiFetch<any[]>(`/api/super-admin/orders${q}`)
       .then(setRows)
+      .catch((err: any) => toast(err.message || 'Failed to load orders', 'error'))
       .finally(() => setLoading(false));
   }, [search]);
 
@@ -961,7 +964,7 @@ function SAPlants({
               </form>
               {(profilePlant.admins || []).map((adm: any) => (
                 <div key={adm.id} className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-3 py-2 rounded-xl text-xs">
-                  <div><strong className="text-[#172033]">{adm.name}</strong> · {adm.email}</div>
+                  <div><strong className="text-[#172033]">{adm.name}</strong> · {adm.email}{adm.phone ? ` · ${adm.phone}` : ''}</div>
                   <button
                     type="button"
                     onClick={() => issueAdminTempPassword(adm)}
@@ -1099,7 +1102,7 @@ function SAAdmins({ search }: { search: string }) {
                 <tr key={u.id} className={tableRowCls}>
                   <td className="py-3 px-4">
                     <div className="font-semibold text-[#172033]">{u.name}</div>
-                    <div className="text-xs text-slate-500">{u.email}</div>
+                    <div className="text-xs text-slate-500">{u.email}{u.phone ? ` · ${u.phone}` : ''}</div>
                   </td>
                   <td className="py-3 px-4">{u.plant_name} · <span className="text-xs text-slate-500">{u.plant_city}</span></td>
                   <td className="py-3 px-4 text-xs text-slate-500 tabular-nums">{formatDateTime(u.last_login_at)}</td>
@@ -1331,7 +1334,11 @@ function SAPlans() {
   const [editing, setEditing] = useState<any>(null);
 
   async function load() {
-    setPlans(await apiFetch('/api/super-admin/plans'));
+    try {
+      setPlans(await apiFetch('/api/super-admin/plans'));
+    } catch (err: any) {
+      toast(err.message || 'Failed to load plans', 'error');
+    }
   }
   useEffect(() => { load(); }, []);
 
@@ -1617,8 +1624,13 @@ function SADiscounts() {
 
 // ── 8. Subscription History & Extensions ─────────────────────────────────────
 function SAExtensions() {
+  const { toast } = useToast();
   const [rows, setRows] = useState<any[]>([]);
-  useEffect(() => { apiFetch<any[]>('/api/super-admin/subscription-history').then(setRows); }, []);
+  useEffect(() => {
+    apiFetch<any[]>('/api/super-admin/subscription-history')
+      .then(setRows)
+      .catch((err: any) => toast(err.message || 'Failed to load history', 'error'));
+  }, []);
   return (
     <div className="space-y-5">
       <PageHeader title="Subscription Extensions & History" subtitle="Complete audit trail of plan changes, renewals, extensions, suspensions, and reactivations." />
@@ -1651,13 +1663,16 @@ function SAExtensions() {
 
 // ── 10. Revenue Reports ──────────────────────────────────────────────────────
 function SAReports() {
+  const { toast } = useToast();
   const [filter, setFilter] = useState({ range: 'this_month', from: '', to: '' });
   const [data, setData] = useState<any>(null);
 
   useEffect(() => {
     const q = new URLSearchParams({ range: filter.range });
     if (filter.range === 'custom') { q.set('from', filter.from); q.set('to', filter.to); }
-    apiFetch(`/api/super-admin/reports/revenue?${q}`).then(setData);
+    apiFetch(`/api/super-admin/reports/revenue?${q}`)
+      .then(setData)
+      .catch((err: any) => toast(err.message || 'Failed to load revenue report', 'error'));
   }, [filter]);
 
   return (
@@ -1746,8 +1761,13 @@ function SANotifications({ onReadChange }: { onReadChange: (n: number) => void }
 
 // ── 12. Audit Logs ───────────────────────────────────────────────────────────
 function SAAuditLogs() {
+  const { toast } = useToast();
   const [rows, setRows] = useState<any[]>([]);
-  useEffect(() => { apiFetch<any[]>('/api/super-admin/audit-logs').then(setRows); }, []);
+  useEffect(() => {
+    apiFetch<any[]>('/api/super-admin/audit-logs')
+      .then(setRows)
+      .catch((err: any) => toast(err.message || 'Failed to load audit logs', 'error'));
+  }, []);
   return (
     <div className="space-y-5">
       <PageHeader title="Audit Logs" subtitle="Immutable trail of administrative actions across all tenants." />
@@ -1782,10 +1802,12 @@ function SASettings() {
   const [integrations, setIntegrations] = useState<any>(null);
 
   useEffect(() => {
-    apiFetch('/api/super-admin/settings').then((d) => {
-      setSettings(d.settings);
-      setIntegrations(d.integrations);
-    });
+    apiFetch('/api/super-admin/settings')
+      .then((d) => {
+        setSettings(d.settings);
+        setIntegrations(d.integrations);
+      })
+      .catch((err: any) => toast(err.message || 'Failed to load settings', 'error'));
   }, []);
 
   async function save(e: React.FormEvent) {
